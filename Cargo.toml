@@ -1,6 +1,6 @@
 [package]
 name = "fastmob-core"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "Rust compute kernels for fastmob mobility analysis."
 license = "BSD-3-Clause"
@@ -8,7 +8,7 @@ repository = "https://github.com/gefgu/fastmob-core"
 homepage = "https://gefgu.github.io/fastmob/"
 documentation = "https://docs.rs/fastmob-core"
 readme = "README.md"
-rust-version = "1.89"
+rust-version = "1.90"
 keywords = ["mobility", "trajectory", "geospatial", "gis", "analysis"]
 categories = ["algorithms", "science"]
 include = [
@@ -38,6 +38,7 @@ moka = { version = "0.12.15", default-features = false, features = ["sync"] }
 linfa = "0.7"
 linfa-clustering = "0.7"
 numkong = { version = "7.6.0", optional = true }
+roaring = { version = "0.11.5", optional = true }
 rustc-hash = "2.1.1"
 fast_paths = "1"
 
@@ -52,7 +53,7 @@ wass = "0.2.0"
 # Keep the historical `simd` default as an alias for the native accelerated
 # crates. CI wheel builds can enable `stvd-emd` without `numkong` to avoid
 # numkong's manylinux/musllinux cross-build issues.
-default = ["simd"]
+default = ["simd", "recast-roaring-persistence"]
 simd = ["numkong", "stvd-emd"]
 numkong = ["dep:numkong"]
 # No longer enables an optional dependency (wass moved to dev-dependencies,
@@ -60,6 +61,7 @@ numkong = ["dep:numkong"]
 # stvd_emd/stvd_candidate_graph/stvd_sparse_sinkhorn modules, since
 # fastmob-py/Cargo.toml and CI/wheel scripts key off this feature name.
 stvd-emd = []
+recast-roaring-persistence = ["dep:roaring"]
 
 [profile.release]
 debug = "line-tables-only"
