@@ -1,3 +1,4 @@
+pub mod angle;
 pub mod haversine;
 pub mod helpers;
 

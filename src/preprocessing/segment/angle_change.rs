@@ -21,7 +21,11 @@
 //! disagreed with the cached MovingPandas reference precisely at each user's
 //! first transition).
 
-use crate::utils::haversine::{angular_difference, bearing_deg, haversine_km};
+use crate::utils::haversine::{haversine_km};
+use crate::utils::angle::{angular_difference, bearing_deg};
+
+use fearless_simd::{dispatch, prelude::*, Level};
+use fearless_simd_macros::simd;
 
 /// AngleChange segment ids for one user's chronologically-sorted slice.
 ///
@@ -92,6 +96,77 @@ pub(crate) fn angle_change_segment_ids_scalar(
 
     out
 }
+
+
+#[simd]
+fn consecutive_f64_diff<S: Simd>(simd: S, values: &[f64], output: &mut [f64]) {
+    let n = values.len().saturating_sub(1);
+    assert_eq!(output.len(), n);
+
+    let width = S::f64s::LEN;
+    let mut i = 0;
+
+    while i + width <= n {
+        let a = S::f64s::from_slice(simd, &values[i..i+width]);
+        let b = S::f64s::from_slice(simd, &values[i+1..i+width+1]);
+
+        (b-a).store_slice(&mut output[i..i+width]);
+
+        i += width;
+    }
+
+    while i < n {
+        output[i] = values[i+1] - values[i];
+        i += 1;
+    }
+}
+
+pub(crate) fn angle_change_segment_ids_mine(
+    lats: &[f64],
+    lngs: &[f64],
+    times: &[f64],
+    min_angle_deg: f64,
+    min_speed_kmh: f64,
+) -> Vec<u32> {
+    let n = lats.len();
+    let mut out = vec![0u32; n];
+
+    if n == 0 {
+        return out;
+    }
+
+    let mut time_diffs = vec![0f64; n-1];
+    let level = Level::new();
+    dispatch!(level, simd => consecutive_f64_diff(simd, times, &mut time_diffs));
+
+    let mut comp_dir = if n >= 2 {
+        bearing_deg(lats[0], lngs[0], lats[1], lngs[1])
+    } else {
+        0.0
+    };
+    let mut group = 0u32;
+
+    for i in 1..n {
+        let dt = time_diffs[i-1];
+        let dist_km = haversine_km(lats[i - 1], lngs[i - 1], lats[i], lngs[i]);
+        let speed_kmh = if dt > 0.0 { dist_km / dt * 3600.0 } else { 0.0 };
+
+        if speed_kmh >= min_speed_kmh {
+            let direction = bearing_deg(lats[i - 1], lngs[i - 1], lats[i], lngs[i]);
+            if angular_difference(comp_dir, direction) >= min_angle_deg {
+                comp_dir = direction;
+                group += 1;
+            }
+        }
+
+        out[i] = group;
+    }
+
+    out
+
+}
+
+
 
 #[cfg(test)]
 mod tests {
