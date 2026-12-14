@@ -10,8 +10,7 @@ use rayon::prelude::*;
 /// projections, radius of gyration) agrees. Use this instead of writing the number again.
 pub const EARTH_RADIUS_KM: f64 = 6_371.008_8;
 
-#[cfg(feature = "numkong")]
-const GEO_HAVERSINE_RADIUS_M: f64 = 6_371_008.8;
+const GEO_HAVERSINE_RADIUS_M: f64 = EARTH_RADIUS_KM * 1000.0;
 #[cfg(feature = "numkong")]
 const NUMKONG_HAVERSINE_RADIUS_M: f64 = 6_335_439.0;
 #[cfg(feature = "numkong")]
@@ -22,6 +21,43 @@ pub fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let p1 = Point::new(lon1, lat1);
     let p2 = Point::new(lon2, lat2);
     Haversine.distance(p1, p2) / 1000.0
+}
+
+/// Great-circle distance in meters between two coordinates in radians.
+pub fn haversine_meters_rad(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let half_delta_lat = (lat2 - lat1) * 0.5;
+    let half_delta_lon = (lon2 - lon1) * 0.5;
+
+    let a = half_delta_lat.sin().powi(2) + lat1.cos() * lat2.cos() * half_delta_lon.sin().powi(2);
+
+    2.0 * GEO_HAVERSINE_RADIUS_M * a.clamp(0.0, 1.0).sqrt().asin()
+}
+
+/// Writes the distance in meters for each consecutive pair of coordinates in decimal degrees.
+///
+/// The coordinate slices must have equal lengths, and `result` must have
+/// `lats.len().saturating_sub(1)` entries.
+pub fn sequential_haversine_meters(lats: &[f64], lngs: &[f64], result: &mut [f64]) {
+    assert_eq!(lats.len(), lngs.len());
+    assert_eq!(result.len(), lats.len().saturating_sub(1));
+    if result.is_empty() {
+        return;
+    }
+
+    let mut prev_lat = lats[0].to_radians();
+    let mut prev_cos_lat = prev_lat.cos();
+    for (i, distance) in result.iter_mut().enumerate() {
+        let next_lat = lats[i + 1].to_radians();
+        let next_cos_lat = next_lat.cos();
+        let half_delta_lat = (next_lat - prev_lat) * 0.5;
+        let half_delta_lon = (lngs[i + 1] - lngs[i]).to_radians() * 0.5;
+        let a = half_delta_lat.sin().powi(2)
+            + prev_cos_lat * next_cos_lat * half_delta_lon.sin().powi(2);
+
+        *distance = 2.0 * GEO_HAVERSINE_RADIUS_M * a.clamp(0.0, 1.0).sqrt().asin();
+        prev_lat = next_lat;
+        prev_cos_lat = next_cos_lat;
+    }
 }
 
 /// Elementwise Haversine distance (metres) between two same-length arrays of

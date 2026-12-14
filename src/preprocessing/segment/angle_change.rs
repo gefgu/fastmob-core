@@ -21,11 +21,15 @@
 //! disagreed with the cached MovingPandas reference precisely at each user's
 //! first transition).
 
-use crate::utils::haversine::{haversine_km};
 use crate::utils::angle::{angular_difference, bearing_deg};
+use crate::utils::haversine::haversine_km;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use crate::utils::haversine::sequential_haversine_meters;
 
-use fearless_simd::{dispatch, prelude::*, Level};
+use fearless_simd::{Level, dispatch, prelude::*};
 use fearless_simd_macros::simd;
+
+const BLK: usize = 512;
 
 /// AngleChange segment ids for one user's chronologically-sorted slice.
 ///
@@ -45,15 +49,16 @@ pub fn angle_change_segment_ids(
 ) -> Vec<u32> {
     // The SIMD kernel reproduces the scalar one exactly, but only for the default-style
     // parameters (no speed filter, a meaningful angle); anything else takes the scalar path.
-    if lats.len() >= 2 && min_speed_kmh <= 0.0 && min_angle_deg > 0.0 && min_angle_deg <= 180.0 {
-        return super::angle_change_simd::angle_change_segment_ids_simd(
-            lats,
-            lngs,
-            times,
-            min_angle_deg,
-        );
-    }
-    angle_change_segment_ids_scalar(lats, lngs, times, min_angle_deg, min_speed_kmh)
+    // if lats.len() >= 2 && min_speed_kmh <= 0.0 && min_angle_deg > 0.0 && min_angle_deg <= 180.0 {
+    //     return super::angle_change_simd::angle_change_segment_ids_simd(
+    //         lats,
+    //         lngs,
+    //         times,
+    //         min_angle_deg,
+    //     );
+    // }
+    // angle_change_segment_ids_scalar(lats, lngs, times, min_angle_deg, min_speed_kmh)
+    angle_change_segment_ids_mine(lats, lngs, times, min_angle_deg, min_speed_kmh)
 }
 
 /// The reference implementation: one scalar pass, straight from MovingPandas' state machine.
@@ -97,9 +102,8 @@ pub(crate) fn angle_change_segment_ids_scalar(
     out
 }
 
-
 #[simd]
-fn consecutive_f64_diff<S: Simd>(simd: S, values: &[f64], output: &mut [f64]) {
+fn sequential_f64_diff<S: Simd>(simd: S, values: &[f64], output: &mut [f64]) {
     let n = values.len().saturating_sub(1);
     assert_eq!(output.len(), n);
 
@@ -107,16 +111,16 @@ fn consecutive_f64_diff<S: Simd>(simd: S, values: &[f64], output: &mut [f64]) {
     let mut i = 0;
 
     while i + width <= n {
-        let a = S::f64s::from_slice(simd, &values[i..i+width]);
-        let b = S::f64s::from_slice(simd, &values[i+1..i+width+1]);
+        let a = S::f64s::from_slice(simd, &values[i..i + width]);
+        let b = S::f64s::from_slice(simd, &values[i + 1..i + width + 1]);
 
-        (b-a).store_slice(&mut output[i..i+width]);
+        (b - a).store_slice(&mut output[i..i + width]);
 
         i += width;
     }
 
     while i < n {
-        output[i] = values[i+1] - values[i];
+        output[i] = values[i + 1] - values[i];
         i += 1;
     }
 }
@@ -135,38 +139,56 @@ pub(crate) fn angle_change_segment_ids_mine(
         return out;
     }
 
-    let mut time_diffs = vec![0f64; n-1];
-    let level = Level::new();
-    dispatch!(level, simd => consecutive_f64_diff(simd, times, &mut time_diffs));
-
     let mut comp_dir = if n >= 2 {
         bearing_deg(lats[0], lngs[0], lats[1], lngs[1])
     } else {
         0.0
     };
+
     let mut group = 0u32;
 
-    for i in 1..n {
-        let dt = time_diffs[i-1];
-        let dist_km = haversine_km(lats[i - 1], lngs[i - 1], lats[i], lngs[i]);
-        let speed_kmh = if dt > 0.0 { dist_km / dt * 3600.0 } else { 0.0 };
+    let min_speed_ms = min_speed_kmh / 3.6; // Converts to m per second
 
-        if speed_kmh >= min_speed_kmh {
-            let direction = bearing_deg(lats[i - 1], lngs[i - 1], lats[i], lngs[i]);
-            if angular_difference(comp_dir, direction) >= min_angle_deg {
-                comp_dir = direction;
-                group += 1;
+    let level = Level::new();
+    let mut time_diffs = [0f64; BLK]; // Fixed 4KB array.
+    let mut dist_m: [f64; 512] = [0f64; BLK];
+    let mut start = 1;
+
+    while start < n {
+        let end = (start + BLK).min(n);
+        let m = end - start;
+
+        dispatch!(level, simd => sequential_f64_diff(simd, &times[start - 1..end], &mut time_diffs[..m]));
+        sequential_haversine_meters(
+            &lats[start - 1..end],
+            &lngs[start - 1..end],
+            &mut dist_m[..m],
+        );
+
+        for k in 0..m {
+            let i = start + k;
+
+            let speed_ms = if time_diffs[k] > 0.0 {
+                dist_m[k] / time_diffs[k]
+            } else {
+                0.0
+            };
+
+            if speed_ms >= min_speed_ms {
+                let direction = bearing_deg(lats[i - 1], lngs[i - 1], lats[i], lngs[i]);
+                if angular_difference(comp_dir, direction) >= min_angle_deg {
+                    comp_dir = direction;
+                    group += 1;
+                }
             }
-        }
 
-        out[i] = group;
+            out[i] = group;
+        }
+        start = end;
     }
 
     out
-
 }
-
-
 
 #[cfg(test)]
 mod tests {

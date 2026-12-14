@@ -16,8 +16,10 @@
 //! This kernel is only used when `min_speed_kmh <= 0`: then every finite, short step passes the
 //! speed filter, so no speed has to be computed. See `angle_change_segment_ids`.
 
+#[cfg(test)]
 use super::angle_change::angle_change_segment_ids_scalar;
-use crate::utils::haversine::{angular_difference, bearing_deg, haversine_km};
+use crate::utils::angle::{angular_difference, bearing_deg};
+use crate::utils::haversine::haversine_km;
 use fearless_simd::{Level, dispatch, prelude::*};
 use fearless_simd_macros::simd;
 

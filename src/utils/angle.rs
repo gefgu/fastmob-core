@@ -11,12 +11,28 @@ pub fn bearing_deg(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
     let lat2_rad = lat2.to_radians();
     let delta_lng_rad = (lng2 - lng1).to_radians();
 
-    let x = delta_lng_rad.sin() * lat2_rad.cos();
-    let y = lat1_rad.cos() * lat2_rad.sin() - lat1_rad.sin() * lat2_rad.cos() * delta_lng_rad.cos();
+    let lat2_cos = lat2_rad.cos();
+
+    let x = delta_lng_rad.sin() * lat2_cos;
+    let y = lat1_rad.cos() * lat2_rad.sin() - lat1_rad.sin() * lat2_cos * delta_lng_rad.cos();
     let initial_bearing_deg = x.atan2(y).to_degrees();
 
     (initial_bearing_deg + 360.0) % 360.0
 }
+
+pub fn bearing_deg_rad(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
+    let delta_lng_rad = lng2 - lng1;
+
+    let lat2_cos = lat2.cos();
+
+    let x = delta_lng_rad.sin() * lat2_cos;
+    let y = lat1.cos() * lat2.sin() - lat1.sin() * lat2_cos * delta_lng_rad.cos();
+    let initial_bearing_deg = x.atan2(y).to_degrees();
+
+    (initial_bearing_deg + 360.0) % 360.0
+}
+
+
 
 /// Smaller angle (degrees, `[0, 180]`) between two compass bearings, handling
 /// wraparound across the `0/360` boundary.
