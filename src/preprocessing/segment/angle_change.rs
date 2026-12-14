@@ -39,6 +39,28 @@ pub fn angle_change_segment_ids(
     min_angle_deg: f64,
     min_speed_kmh: f64,
 ) -> Vec<u32> {
+    // The SIMD kernel reproduces the scalar one exactly, but only for the default-style
+    // parameters (no speed filter, a meaningful angle); anything else takes the scalar path.
+    if lats.len() >= 2 && min_speed_kmh <= 0.0 && min_angle_deg > 0.0 && min_angle_deg <= 180.0 {
+        return super::angle_change_simd::angle_change_segment_ids_simd(
+            lats,
+            lngs,
+            times,
+            min_angle_deg,
+        );
+    }
+    angle_change_segment_ids_scalar(lats, lngs, times, min_angle_deg, min_speed_kmh)
+}
+
+/// The reference implementation: one scalar pass, straight from MovingPandas' state machine.
+/// Kept as the exactness oracle for the SIMD kernel and as its fallback.
+pub(crate) fn angle_change_segment_ids_scalar(
+    lats: &[f64],
+    lngs: &[f64],
+    times: &[f64],
+    min_angle_deg: f64,
+    min_speed_kmh: f64,
+) -> Vec<u32> {
     let n = lats.len();
     let mut out = vec![0u32; n];
     if n == 0 {

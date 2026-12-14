@@ -27,6 +27,7 @@
 //! segmentation criteria".
 
 pub mod angle_change;
+mod angle_change_simd;
 pub mod observation_gap;
 pub mod speed;
 pub mod stop;
