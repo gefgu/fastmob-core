@@ -12,6 +12,7 @@
 //! (i.e. it does not split anything), the row-preserving analogue of
 //! `ObservationGapSplitter` never seeing a gap there.
 
+use super::Timestamp;
 use crate::utils::haversine::haversine_km;
 
 /// Speed segment ids for one user's chronologically-sorted slice.
@@ -25,10 +26,10 @@ use crate::utils::haversine::haversine_km;
 /// least `duration_s` are bracketed by a new segment id on entry and a
 /// further new segment id on exit; shorter non-moving runs are folded into
 /// the surrounding segment with no split.
-pub fn speed_segment_ids(
+pub fn speed_segment_ids<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     speed_min_kmh: f64,
     speed_max_kmh: f64,
     duration_s: f64,
@@ -40,7 +41,7 @@ pub fn speed_segment_ids(
     }
 
     let is_moving = |i: usize| -> bool {
-        let dt = times[i] - times[i - 1];
+        let dt = times[i].seconds_since(times[i - 1]);
         let dist_km = haversine_km(lats[i - 1], lngs[i - 1], lats[i], lngs[i]);
         let speed_kmh = if dt > 0.0 { dist_km / dt * 3600.0 } else { 0.0 };
         speed_kmh >= speed_min_kmh && speed_kmh <= speed_max_kmh
@@ -60,7 +61,7 @@ pub fn speed_segment_ids(
         while run_end + 1 < n && !is_moving(run_end + 1) {
             run_end += 1;
         }
-        let run_duration_s = times[run_end] - times[run_start];
+        let run_duration_s = times[run_end].seconds_since(times[run_start]);
 
         if run_duration_s >= duration_s {
             group += 1;
@@ -87,7 +88,7 @@ mod tests {
     #[test]
     fn empty_and_single_point_inputs() {
         assert_eq!(
-            speed_segment_ids(&[], &[], &[], 0.0, f64::INFINITY, 300.0),
+            speed_segment_ids::<f64>(&[], &[], &[], 0.0, f64::INFINITY, 300.0),
             Vec::<u32>::new()
         );
         assert_eq!(

@@ -5,11 +5,13 @@
 //! previous point strictly exceeds `gap`; this module reproduces the same
 //! cumulative-sum-of-boolean-gaps grouping, row-for-row.
 
+use super::Timestamp;
+
 /// ObservationGap segment ids for one user's chronologically-sorted slice.
 ///
 /// Point `0` always starts segment `0`. For `i >= 1`, a new segment starts
 /// at `i` whenever `times[i] - times[i-1] > gap_s`.
-pub fn observation_gap_segment_ids(times: &[f64], gap_s: f64) -> Vec<u32> {
+pub fn observation_gap_segment_ids<T: Timestamp>(times: &[T], gap_s: f64) -> Vec<u32> {
     let n = times.len();
     let mut out = vec![0u32; n];
     if n == 0 {
@@ -18,7 +20,7 @@ pub fn observation_gap_segment_ids(times: &[f64], gap_s: f64) -> Vec<u32> {
 
     let mut group = 0u32;
     for i in 1..n {
-        if times[i] - times[i - 1] > gap_s {
+        if times[i].seconds_since(times[i - 1]) > gap_s {
             group += 1;
         }
         out[i] = group;
@@ -32,7 +34,10 @@ mod tests {
 
     #[test]
     fn empty_and_single_point_inputs() {
-        assert_eq!(observation_gap_segment_ids(&[], 60.0), Vec::<u32>::new());
+        assert_eq!(
+            observation_gap_segment_ids::<f64>(&[], 60.0),
+            Vec::<u32>::new()
+        );
         assert_eq!(observation_gap_segment_ids(&[0.0], 60.0), vec![0]);
     }
 
