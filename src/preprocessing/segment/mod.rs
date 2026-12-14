@@ -67,9 +67,17 @@ pub const NULL_TIMESTAMP_MS: i64 = i64::MIN;
 
 impl Timestamp for i64 {
     fn seconds_since(self, earlier: Self) -> f64 {
+        // The null sentinel behaves like the NaN the seconds path used: every comparison on it is false.
+        // `saturating_sub` only matters for absurd inputs; valid millisecond epochs never get near it.
+        if self == NULL_TIMESTAMP_MS || earlier == NULL_TIMESTAMP_MS {
+            return f64::NAN;
+        }
         self.saturating_sub(earlier) as f64 / 1000.0
     }
     fn to_seconds(self) -> f64 {
+        if self == NULL_TIMESTAMP_MS {
+            return f64::NAN;
+        }
         self as f64 / 1000.0
     }
     fn is_usable(self) -> bool {
@@ -198,6 +206,8 @@ impl SegmentConfig {
 /// bucket-id array and dispatching through `ValueChange`); if `ValueChange`
 /// is selected without a `bucket_ids` array, every point is assigned to
 /// segment `0` rather than panicking.
+/// `len` is the number of rows in the slice. Only `ValueChange` needs it (it reads no columns of its own when
+/// there are no bucket ids); for the other methods it must equal `times.len()`.
 fn segment_user_slice<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
@@ -206,6 +216,7 @@ fn segment_user_slice<T: Timestamp>(
     len: usize,
     config: &SegmentConfig,
 ) -> Vec<u32> {
+    debug_assert!(!config.method.reads_times() || times.len() == len);
     match config.method {
         SegmentMethod::AngleChange => angle_change::angle_change_segment_ids(
             lats,
@@ -722,10 +733,28 @@ mod tests {
             1e12,
             f64::INFINITY,
         );
-        let times = [0i64, 1234, 2468, 3703, 3703 + 1234];
+        // epoch-scale values, where two f64 seconds values cannot always represent a millisecond exactly
+        let base = 1_700_000_000_123i64;
+        let times = [
+            base,
+            base + 1234,
+            base + 2468,
+            base + 3703,
+            base + 3703 + 1234,
+        ];
         let zeros = [0.0; 5];
         let out = segment_trajectory_impl(&zeros, &zeros, &times, &[(0, 5)], None, &cfg);
         assert_eq!(out, vec![0, 0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn the_null_sentinel_never_splits_even_on_the_contiguous_path() {
+        // like the NaN of the seconds path: comparisons involving it are false, so no spurious split
+        let cfg = config(SegmentMethod::ObservationGap);
+        let times = [0i64, 1_000, NULL_TIMESTAMP_MS, 2_000, 3_000];
+        let zeros = [0.0; 5];
+        let out = segment_trajectory_impl(&zeros, &zeros, &times, &[(0, 5)], None, &cfg);
+        assert_eq!(out, vec![0; 5]);
     }
 
     #[test]
@@ -747,9 +776,8 @@ mod tests {
     }
 
     #[test]
-    fn value_change_does_not_read_timestamps() {
-        // every timestamp is the null sentinel, yet rows are only excluded by coordinates for this method
-        // when the timestamp is unusable -- so use valid timestamps and check the output length instead
+    fn value_change_output_length_does_not_depend_on_gathered_times() {
+        // ValueChange gathers no timestamps; with no bucket ids its output must still have one id per valid row
         let (lats, lngs) = (vec![0.0; 4], vec![0.0; 4]);
         let times = vec![0i64, 1, 2, 3];
         let out = segment_trajectory_indexed_impl(
