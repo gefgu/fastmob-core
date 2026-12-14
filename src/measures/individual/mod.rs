@@ -12,7 +12,8 @@ pub mod motifs;
 pub mod radius_of_gyration;
 pub mod recency_rank;
 pub mod spatial_counts;
-pub mod time_ordering;
 pub mod total_distance;
 pub mod uncorrelated_entropy;
 pub mod waiting_times;
+
+pub use crate::utils::time_ordering;
