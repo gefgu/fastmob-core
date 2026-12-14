@@ -21,6 +21,7 @@
 //! disagreed with the cached MovingPandas reference precisely at each user's
 //! first transition).
 
+use super::Timestamp;
 use crate::utils::haversine::{angular_difference, bearing_deg, haversine_km};
 
 /// AngleChange segment ids for one user's chronologically-sorted slice.
@@ -32,10 +33,10 @@ use crate::utils::haversine::{angular_difference, bearing_deg, haversine_km};
 /// which starts at `bearing_deg(0, 1)` (see this module's docs); deviations
 /// of at least `min_angle_deg` while at least `min_speed_kmh` bump the
 /// segment id and become the new reference bearing.
-pub fn angle_change_segment_ids(
+pub fn angle_change_segment_ids<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     min_angle_deg: f64,
     min_speed_kmh: f64,
 ) -> Vec<u32> {
@@ -53,7 +54,7 @@ pub fn angle_change_segment_ids(
     let mut group = 0u32;
 
     for i in 1..n {
-        let dt = times[i] - times[i - 1];
+        let dt = times[i].seconds_since(times[i - 1]);
         let dist_km = haversine_km(lats[i - 1], lngs[i - 1], lats[i], lngs[i]);
         let speed_kmh = if dt > 0.0 { dist_km / dt * 3600.0 } else { 0.0 };
 
@@ -82,7 +83,7 @@ mod tests {
     #[test]
     fn empty_and_single_point_inputs() {
         assert_eq!(
-            angle_change_segment_ids(&[], &[], &[], 45.0, 0.0),
+            angle_change_segment_ids::<f64>(&[], &[], &[], 45.0, 0.0),
             Vec::<u32>::new()
         );
         assert_eq!(

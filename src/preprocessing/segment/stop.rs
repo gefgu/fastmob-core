@@ -12,6 +12,7 @@
 //! after it — i.e. every row is kept, and a detected stop is represented as
 //! a segment of its own rather than a gap.
 
+use super::Timestamp;
 use crate::preprocessing::stay_locations::detect_stops_for_user;
 
 /// Stop segment ids for one user's chronologically-sorted slice.
@@ -24,10 +25,10 @@ use crate::preprocessing::stay_locations::detect_stops_for_user;
 /// moving/stop segments with the detected stop's own rows isolated in their
 /// own segment, exactly bracketed by the moving segments on either side.
 #[allow(clippy::too_many_arguments)]
-pub fn stop_segment_ids(
+pub fn stop_segment_ids<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     stop_radius_km: f64,
     minutes_for_a_stop: f64,
     no_data_for_minutes: f64,
@@ -38,6 +39,12 @@ pub fn stop_segment_ids(
     if n == 0 {
         return out;
     }
+
+    // The stop detector works on absolute times in seconds and already copies its input (it dedups it), so the
+    // conversion from the caller's representation happens here, per user, with the same `ms / 1000.0` the
+    // adapters used to apply up front.
+    let times: Vec<f64> = times.iter().map(|t| t.to_seconds()).collect();
+    let times = times.as_slice();
 
     // include_last=true: segmentation needs the trailing open stay closed
     // like every other detected stop, unlike generate_staypoints() where it's
@@ -91,7 +98,7 @@ mod tests {
     #[test]
     fn empty_and_single_point_inputs() {
         assert_eq!(
-            stop_segment_ids(&[], &[], &[], 0.2, 20.0, 1e12, f64::INFINITY),
+            stop_segment_ids::<f64>(&[], &[], &[], 0.2, 20.0, 1e12, f64::INFINITY),
             Vec::<u32>::new()
         );
         assert_eq!(

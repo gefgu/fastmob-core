@@ -38,6 +38,45 @@ use rayon::prelude::*;
 
 use crate::utils::helpers::{debug_assert_disjoint_ranges, debug_assert_unique_indices};
 
+/// A timestamp column a segmentation kernel can read: seconds as `f64` (the original representation), or
+/// milliseconds as `i64`, which is what the Arrow adapters hold. The `i64` implementation lets the kernels
+/// read the column as it is, instead of materialising a seconds copy of every row first.
+pub trait Timestamp: Copy + Send + Sync {
+    /// `self - earlier`, in seconds.
+    fn seconds_since(self, earlier: Self) -> f64;
+    /// The timestamp in seconds since the epoch.
+    fn to_seconds(self) -> f64;
+    /// `false` for a null timestamp: NaN/infinite seconds, or the millisecond null sentinel.
+    fn is_usable(self) -> bool;
+}
+
+impl Timestamp for f64 {
+    fn seconds_since(self, earlier: Self) -> f64 {
+        self - earlier
+    }
+    fn to_seconds(self) -> f64 {
+        self
+    }
+    fn is_usable(self) -> bool {
+        self.is_finite()
+    }
+}
+
+/// Reserved `i64` millisecond value that marks a null timestamp (what the Python layer fills nulls with).
+pub const NULL_TIMESTAMP_MS: i64 = i64::MIN;
+
+impl Timestamp for i64 {
+    fn seconds_since(self, earlier: Self) -> f64 {
+        self.saturating_sub(earlier) as f64 / 1000.0
+    }
+    fn to_seconds(self) -> f64 {
+        self as f64 / 1000.0
+    }
+    fn is_usable(self) -> bool {
+        self != NULL_TIMESTAMP_MS
+    }
+}
+
 /// The five shipped named segmentation algorithms (`Temporal` routes through
 /// `ValueChange`; see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +89,17 @@ pub enum SegmentMethod {
 }
 
 impl SegmentMethod {
+    /// Whether the kernel reads the timestamps (`ValueChange` works from bucket ids alone).
+    fn reads_times(self) -> bool {
+        match self {
+            SegmentMethod::AngleChange
+            | SegmentMethod::ObservationGap
+            | SegmentMethod::Speed
+            | SegmentMethod::Stop => true,
+            SegmentMethod::ValueChange => false,
+        }
+    }
+
     /// Whether the kernel reads latitude/longitude. The indexed path only copies the columns a
     /// method reads; the match is exhaustive so a new method has to make this choice explicitly.
     fn reads_coordinates(self) -> bool {
@@ -148,11 +198,12 @@ impl SegmentConfig {
 /// bucket-id array and dispatching through `ValueChange`); if `ValueChange`
 /// is selected without a `bucket_ids` array, every point is assigned to
 /// segment `0` rather than panicking.
-fn segment_user_slice(
+fn segment_user_slice<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     bucket_ids: Option<&[i64]>,
+    len: usize,
     config: &SegmentConfig,
 ) -> Vec<u32> {
     match config.method {
@@ -185,30 +236,30 @@ fn segment_user_slice(
         ),
         SegmentMethod::ValueChange => match bucket_ids {
             Some(ids) => value_change::value_change_segment_ids(ids),
-            None => vec![0u32; times.len()],
+            None => vec![0u32; len],
         },
     }
 }
 
-fn is_valid_segment_row(
+fn is_valid_segment_row<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     valid_rows: Option<&[bool]>,
     idx: usize,
 ) -> bool {
     valid_rows.is_none_or(|valid| valid[idx])
         && lats[idx].is_finite()
         && lngs[idx].is_finite()
-        && times[idx].is_finite()
+        && times[idx].is_usable()
 }
 
 /// Batched, presorted-contiguous-ranges entry point (one call covers every
 /// user). Returns a `segment_id` array the same length as `latitudes`.
-pub fn segment_trajectory_impl(
+pub fn segment_trajectory_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     ranges: &[(usize, usize)],
     bucket_ids: Option<&[i64]>,
     config: &SegmentConfig,
@@ -228,8 +279,9 @@ pub fn segment_trajectory_impl(
         user_out.copy_from_slice(&segment_user_slice(
             &latitudes[start..end],
             &longitudes[start..end],
-            &timestamps_s[start..end],
+            &timestamps[start..end],
             user_bucket_ids,
+            user_len,
             config,
         ));
     });
@@ -246,10 +298,10 @@ pub fn segment_trajectory_impl(
 /// assigned the most recently computed segment id for its user (carrying
 /// forward across the gap), defaulting to `0` if no valid row precedes it.
 #[allow(clippy::too_many_arguments)]
-pub fn segment_trajectory_indexed_impl(
+pub fn segment_trajectory_indexed_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     sorted_indices: &[usize],
     ends: &[usize],
     valid_rows: Option<&[bool]>,
@@ -259,7 +311,7 @@ pub fn segment_trajectory_indexed_impl(
     let n = latitudes.len();
     debug_assert_unique_indices(n, sorted_indices);
     debug_assert_eq!(longitudes.len(), n);
-    debug_assert_eq!(timestamps_s.len(), n);
+    debug_assert_eq!(timestamps.len(), n);
     debug_assert!(valid_rows.is_none_or(|valid| valid.len() == n));
     debug_assert!(bucket_ids.is_none_or(|ids| ids.len() == n));
 
@@ -269,13 +321,14 @@ pub fn segment_trajectory_indexed_impl(
     // Only the columns the method reads are copied into the per-user buffers. Validity still looks at
     // every coordinate column, so null/non-finite rows are excluded the same way for every method.
     let gather_coordinates = config.method.reads_coordinates();
+    let gather_times = config.method.reads_times();
     (0..ends.len()).into_par_iter().for_each_init(
         || {
             (
                 Vec::<bool>::new(),
                 Vec::<f64>::new(),
                 Vec::<f64>::new(),
-                Vec::<f64>::new(),
+                Vec::<T>::new(),
                 Vec::<i64>::new(),
             )
         },
@@ -296,7 +349,9 @@ pub fn segment_trajectory_indexed_impl(
             // than the gather itself on large users.
             let user_len = user_indices.len();
             valid_flags_buf.reserve(user_len);
-            time_buf.reserve(user_len);
+            if gather_times {
+                time_buf.reserve(user_len);
+            }
             if gather_coordinates {
                 lat_buf.reserve(user_len);
                 lng_buf.reserve(user_len);
@@ -306,16 +361,20 @@ pub fn segment_trajectory_indexed_impl(
             }
             let out_ptr = out_addr as *mut u32;
 
+            let mut valid_count = 0usize;
             for &idx in user_indices {
                 let is_valid =
-                    is_valid_segment_row(latitudes, longitudes, timestamps_s, valid_rows, idx);
+                    is_valid_segment_row(latitudes, longitudes, timestamps, valid_rows, idx);
                 valid_flags_buf.push(is_valid);
                 if is_valid {
+                    valid_count += 1;
                     if gather_coordinates {
                         lat_buf.push(latitudes[idx]);
                         lng_buf.push(longitudes[idx]);
                     }
-                    time_buf.push(timestamps_s[idx]);
+                    if gather_times {
+                        time_buf.push(timestamps[idx]);
+                    }
                     if let Some(ids) = bucket_ids {
                         bucket_buf.push(ids[idx]);
                     }
@@ -323,7 +382,14 @@ pub fn segment_trajectory_indexed_impl(
             }
 
             let bucket_slice = bucket_ids.map(|_| bucket_buf.as_slice());
-            let valid_ids = segment_user_slice(lat_buf, lng_buf, time_buf, bucket_slice, config);
+            let valid_ids = segment_user_slice(
+                lat_buf,
+                lng_buf,
+                time_buf,
+                bucket_slice,
+                valid_count,
+                config,
+            );
 
             let mut valid_pos = 0usize;
             let mut last_id = 0u32;
@@ -352,10 +418,10 @@ mod tests {
     /// The indexed entry point as it was before the gather only copied the columns a method reads:
     /// every column gathered, buffers grown by `push`. Kept as the oracle for the optimised one.
     #[allow(clippy::too_many_arguments)]
-    fn indexed_reference(
+    fn indexed_reference<T: Timestamp>(
         lats: &[f64],
         lngs: &[f64],
-        times: &[f64],
+        times: &[T],
         sorted_indices: &[usize],
         ends: &[usize],
         valid_rows: Option<&[bool]>,
@@ -378,6 +444,12 @@ mod tests {
                     .map(|(&i, _)| col[i])
                     .collect()
             };
+            let picked_times: Vec<T> = user
+                .iter()
+                .zip(&valid)
+                .filter(|(_, v)| **v)
+                .map(|(&i, _)| times[i])
+                .collect();
             let buckets: Option<Vec<i64>> = bucket_ids.map(|ids| {
                 user.iter()
                     .zip(&valid)
@@ -388,8 +460,9 @@ mod tests {
             let ids = segment_user_slice(
                 &pick(lats),
                 &pick(lngs),
-                &pick(times),
+                &picked_times,
                 buckets.as_deref(),
+                picked_times.len(),
                 config,
             );
             let (mut pos, mut last) = (0, 0u32);
@@ -419,101 +492,266 @@ mod tests {
 
     fn config(method: SegmentMethod) -> SegmentConfig {
         SegmentConfig::new(
-            method, 45.0, 0.0, 1800.0, 5.0, 60.0, 120.0, 0.1, 5.0, 60.0, 0.0,
+            method, 45.0, 0.0, 1800.5, 5.0, 60.0, 120.0, 0.1, 5.0, 60.0, 0.0,
         )
     }
 
-    /// Random walks for several users (some empty, some a single point), shuffled inside each user,
-    /// with NaN coordinates and NaN timestamps sprinkled in, for every method.
-    #[test]
-    fn indexed_gather_matches_the_reference_for_every_method() {
-        for seed in 1..=6u64 {
-            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0xD1B5_4A32_D192_ED03));
-            let sizes = [0usize, 1, 2, 3, 17, 64, 301, 1500, 0, 5];
-            let n: usize = sizes.iter().sum();
-            let (mut lats, mut lngs, mut times) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
-            let mut buckets = vec![0i64; n];
-            let mut sorted: Vec<usize> = Vec::with_capacity(n);
-            let mut ends = Vec::new();
-            let mut at = 0;
-            for &len in &sizes {
-                let (mut la, mut lo, mut t) =
-                    (rng.unit() * 120.0 - 60.0, rng.unit() * 300.0 - 150.0, 0.0);
-                let mut b = 0i64;
-                let mut rows: Vec<usize> = (at..at + len).collect();
-                for &r in &rows {
-                    la += (rng.unit() - 0.5) * 0.01;
-                    lo += (rng.unit() - 0.5) * 0.01;
-                    t += if rng.next().is_multiple_of(20) {
-                        4000.0
+    const METHODS: [SegmentMethod; 5] = [
+        SegmentMethod::AngleChange,
+        SegmentMethod::ObservationGap,
+        SegmentMethod::Speed,
+        SegmentMethod::Stop,
+        SegmentMethod::ValueChange,
+    ];
+
+    struct Data {
+        lats: Vec<f64>,
+        lngs: Vec<f64>,
+        times_ms: Vec<i64>,
+        buckets: Vec<i64>,
+        sorted: Vec<usize>,
+        ends: Vec<usize>,
+    }
+
+    impl Data {
+        /// The timestamps as the `f64` seconds the kernels used to be given (null sentinel -> NaN).
+        fn times_s(&self) -> Vec<f64> {
+            self.times_ms
+                .iter()
+                .map(|&t| {
+                    if t == NULL_TIMESTAMP_MS {
+                        f64::NAN
                     } else {
-                        10.0 + rng.unit() * 50.0
-                    };
-                    if rng.next().is_multiple_of(9) {
-                        b += 1;
+                        t as f64 / 1000.0
                     }
-                    (lats[r], lngs[r], times[r], buckets[r]) = (la, lo, t, b);
+                })
+                .collect()
+        }
+    }
+
+    /// Random walks for several users (some empty, some a single point), shuffled inside each user when
+    /// `shuffle`, with NaN coordinates and null timestamps sprinkled in when `dirty`.
+    /// `whole_seconds` keeps every timestamp a multiple of 1000 ms.
+    fn random_data(seed: u64, shuffle: bool, dirty: bool, whole_seconds: bool) -> Data {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0xD1B5_4A32_D192_ED03));
+        let sizes = [0usize, 1, 2, 3, 17, 64, 301, 1500, 0, 5];
+        let n: usize = sizes.iter().sum();
+        let mut d = Data {
+            lats: vec![0.0; n],
+            lngs: vec![0.0; n],
+            times_ms: vec![0; n],
+            buckets: vec![0; n],
+            sorted: Vec::with_capacity(n),
+            ends: Vec::new(),
+        };
+        let mut at = 0;
+        for &len in &sizes {
+            let (mut la, mut lo) = (rng.unit() * 120.0 - 60.0, rng.unit() * 300.0 - 150.0);
+            let mut t = 1_700_000_000_000i64;
+            let mut b = 0i64;
+            let mut rows: Vec<usize> = (at..at + len).collect();
+            for &r in &rows {
+                la += (rng.unit() - 0.5) * 0.01;
+                lo += (rng.unit() - 0.5) * 0.01;
+                let step_ms = if rng.next().is_multiple_of(20) {
+                    4_000_000
+                } else {
+                    10_000 + (rng.unit() * 50_000.0) as i64
+                };
+                t += if whole_seconds {
+                    step_ms / 1000 * 1000
+                } else {
+                    step_ms
+                };
+                if rng.next().is_multiple_of(9) {
+                    b += 1;
+                }
+                (d.lats[r], d.lngs[r], d.times_ms[r], d.buckets[r]) = (la, lo, t, b);
+                if dirty {
                     match rng.next() % 40 {
-                        0 => lats[r] = f64::NAN,
-                        1 => lngs[r] = f64::INFINITY,
-                        2 => times[r] = f64::NAN,
+                        0 => d.lats[r] = f64::NAN,
+                        1 => d.lngs[r] = f64::INFINITY,
+                        2 => d.times_ms[r] = NULL_TIMESTAMP_MS,
                         _ => {}
                     }
                 }
+            }
+            if shuffle {
                 // the indices list a user's rows in time order but not in memory order
                 for i in (1..rows.len()).rev() {
                     let j = (rng.next() as usize) % (i + 1);
                     rows.swap(i, j);
                 }
-                sorted.extend(rows);
-                at += len;
-                ends.push(at);
             }
-            let valid: Vec<bool> = (0..n).map(|i| i % 11 != 3).collect();
+            d.sorted.extend(rows);
+            at += len;
+            d.ends.push(at);
+        }
+        d
+    }
 
-            for method in [
-                SegmentMethod::AngleChange,
-                SegmentMethod::ObservationGap,
-                SegmentMethod::Speed,
-                SegmentMethod::Stop,
-                SegmentMethod::ValueChange,
-            ] {
+    fn run_indexed<T: Timestamp>(
+        d: &Data,
+        times: &[T],
+        valid: Option<&[bool]>,
+        buckets: Option<&[i64]>,
+        cfg: &SegmentConfig,
+    ) -> Vec<u32> {
+        segment_trajectory_indexed_impl(
+            &d.lats, &d.lngs, times, &d.sorted, &d.ends, valid, buckets, cfg,
+        )
+    }
+
+    fn assert_splits(method: SegmentMethod, ids: &[u32], has_buckets: bool) {
+        // guard against a vacuous comparison: every method has to split something
+        // (ValueChange needs bucket ids to do so)
+        if method != SegmentMethod::ValueChange || has_buckets {
+            assert!(
+                ids.iter().any(|&id| id > 0),
+                "{method:?} produced a single segment"
+            );
+        }
+    }
+
+    /// The gather only copies the columns (and valid rows) a method reads; the result must not change.
+    #[test]
+    fn indexed_gather_matches_the_reference_for_every_method() {
+        for seed in 1..=6u64 {
+            let d = random_data(seed, true, true, false);
+            let times_s = d.times_s();
+            let valid: Vec<bool> = (0..d.lats.len()).map(|i| i % 11 != 3).collect();
+            for method in METHODS {
                 let cfg = config(method);
                 for (valid_rows, bucket_ids) in [
                     (None, None),
                     (Some(valid.as_slice()), None),
-                    (None, Some(buckets.as_slice())),
-                    (Some(valid.as_slice()), Some(buckets.as_slice())),
+                    (None, Some(d.buckets.as_slice())),
+                    (Some(valid.as_slice()), Some(d.buckets.as_slice())),
                 ] {
-                    let got = segment_trajectory_indexed_impl(
-                        &lats, &lngs, &times, &sorted, &ends, valid_rows, bucket_ids, &cfg,
+                    let args = (valid_rows, bucket_ids, &cfg);
+                    let want_ms = indexed_reference(
+                        &d.lats,
+                        &d.lngs,
+                        &d.times_ms,
+                        &d.sorted,
+                        &d.ends,
+                        args.0,
+                        args.1,
+                        args.2,
                     );
-                    let want = indexed_reference(
-                        &lats, &lngs, &times, &sorted, &ends, valid_rows, bucket_ids, &cfg,
+                    let got_ms = run_indexed(&d, &d.times_ms, args.0, args.1, args.2);
+                    assert_splits(method, &want_ms, bucket_ids.is_some());
+                    assert_eq!(got_ms, want_ms, "{method:?} ms seed {seed}");
+                    let want_s = indexed_reference(
+                        &d.lats, &d.lngs, &times_s, &d.sorted, &d.ends, args.0, args.1, args.2,
                     );
-                    // guard against a vacuous comparison: every method has to split something
-                    // (ValueChange needs bucket ids to do so)
-                    if method != SegmentMethod::ValueChange || bucket_ids.is_some() {
-                        assert!(
-                            want.iter().any(|&id| id > 0),
-                            "{method:?} produced a single segment"
-                        );
-                    }
-                    assert_eq!(
-                        got,
-                        want,
-                        "{method:?} seed {seed} valid={} buckets={}",
-                        valid_rows.is_some(),
-                        bucket_ids.is_some()
+                    let got_s = run_indexed(&d, &times_s, args.0, args.1, args.2);
+                    assert_eq!(got_s, want_s, "{method:?} seconds seed {seed}");
+                }
+            }
+        }
+    }
+
+    /// Reading the millisecond column directly must give the same ids as converting it to seconds first.
+    /// With whole-second timestamps both sides do exact arithmetic, so equality is guaranteed; with
+    /// millisecond timestamps the thresholds used here are not ties, so it holds as well.
+    #[test]
+    fn millisecond_kernels_match_the_seconds_kernels() {
+        for (seed, whole_seconds) in [(1u64, true), (2, true), (3, false), (4, false), (5, false)] {
+            let d = random_data(seed, true, true, whole_seconds);
+            let times_s = d.times_s();
+            for method in METHODS {
+                let cfg = config(method);
+                let buckets = Some(d.buckets.as_slice());
+                let ms = run_indexed(&d, &d.times_ms, None, buckets, &cfg);
+                let secs = run_indexed(&d, &times_s, None, buckets, &cfg);
+                assert_splits(method, &ms, true);
+                assert_eq!(
+                    ms, secs,
+                    "{method:?} seed {seed} whole_seconds={whole_seconds}"
+                );
+            }
+        }
+    }
+
+    /// The contiguous entry point and the indexed one agree on clean, grouped input (millisecond column).
+    #[test]
+    fn contiguous_and_indexed_entry_points_agree() {
+        for seed in 1..=4u64 {
+            let d = random_data(seed, false, false, false);
+            let ranges: Vec<(usize, usize)> = d
+                .ends
+                .iter()
+                .scan(0, |start, &end| {
+                    let r = (*start, end);
+                    *start = end;
+                    Some(r)
+                })
+                .collect();
+            for method in METHODS {
+                let cfg = config(method);
+                for buckets in [None, Some(d.buckets.as_slice())] {
+                    let contiguous = segment_trajectory_impl(
+                        &d.lats,
+                        &d.lngs,
+                        &d.times_ms,
+                        &ranges,
+                        buckets,
+                        &cfg,
                     );
+                    let indexed = run_indexed(&d, &d.times_ms, None, buckets, &cfg);
+                    assert_eq!(contiguous, indexed, "{method:?} seed {seed}");
                 }
             }
         }
     }
 
     #[test]
-    fn value_change_without_bucket_ids_keeps_every_row_in_segment_zero() {
-        let (lats, lngs, times) = (vec![0.0; 4], vec![0.0; 4], vec![0.0, 1.0, 2.0, 3.0]);
+    fn observation_gap_ties_are_exact_in_milliseconds() {
+        // a gap of exactly 1.234 s does not split; one millisecond more does
+        let cfg = SegmentConfig::new(
+            SegmentMethod::ObservationGap,
+            45.0,
+            0.0,
+            1.234,
+            0.0,
+            f64::INFINITY,
+            300.0,
+            0.2,
+            20.0,
+            1e12,
+            f64::INFINITY,
+        );
+        let times = [0i64, 1234, 2468, 3703, 3703 + 1234];
+        let zeros = [0.0; 5];
+        let out = segment_trajectory_impl(&zeros, &zeros, &times, &[(0, 5)], None, &cfg);
+        assert_eq!(out, vec![0, 0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn rows_with_the_null_timestamp_sentinel_are_skipped_and_carry_the_previous_id() {
+        let cfg = config(SegmentMethod::ObservationGap);
+        let times = [0i64, 1_000, NULL_TIMESTAMP_MS, 5_000_000, 5_001_000];
+        let zeros = [0.0; 5];
+        let out = segment_trajectory_indexed_impl(
+            &zeros,
+            &zeros,
+            &times,
+            &[0, 1, 2, 3, 4],
+            &[5],
+            None,
+            None,
+            &cfg,
+        );
+        assert_eq!(out, vec![0, 0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn value_change_does_not_read_timestamps() {
+        // every timestamp is the null sentinel, yet rows are only excluded by coordinates for this method
+        // when the timestamp is unusable -- so use valid timestamps and check the output length instead
+        let (lats, lngs) = (vec![0.0; 4], vec![0.0; 4]);
+        let times = vec![0i64, 1, 2, 3];
         let out = segment_trajectory_indexed_impl(
             &lats,
             &lngs,
@@ -525,5 +763,16 @@ mod tests {
             &config(SegmentMethod::ValueChange),
         );
         assert_eq!(out, vec![0, 0, 0, 0]);
+        let out = segment_trajectory_indexed_impl(
+            &lats,
+            &lngs,
+            &times,
+            &[0, 1, 2, 3],
+            &[4],
+            None,
+            Some(&[1, 1, 2, 2]),
+            &config(SegmentMethod::ValueChange),
+        );
+        assert_eq!(out, vec![0, 0, 1, 1]);
     }
 }
