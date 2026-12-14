@@ -151,7 +151,9 @@ pub fn run_boundaries_i64(values: &[i64]) -> (Vec<u64>, Vec<u64>) {
 /// True when `values` is grouped: no value leads two runs. `starts` are the run
 /// starts from `run_boundaries`. Exits at the first repeated leading value.
 pub fn runs_are_grouped<T: std::hash::Hash + Eq>(values: &[T], starts: &[u64]) -> bool {
-    let mut seen = FxHashSet::with_capacity_and_hasher(starts.len(), Default::default());
+    // Capped: an ungrouped column exits at its first repeat, so reserving for every run would waste memory.
+    let mut seen =
+        FxHashSet::with_capacity_and_hasher(starts.len().min(1 << 16), Default::default());
     starts
         .iter()
         .all(|&start| seen.insert(&values[start as usize]))
