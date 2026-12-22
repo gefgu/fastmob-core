@@ -3,6 +3,7 @@
 //!
 //! One test binary, so that the crate is linked only once.
 
+mod cleaning;
 mod collective;
 mod common;
 mod entropy;
@@ -11,6 +12,8 @@ mod hierarchy;
 mod individual;
 mod interpolate;
 mod privacy;
+mod simplify;
 mod smooth;
+mod stays;
 mod time_ordering;
 mod trajectory_distance;

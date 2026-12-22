@@ -349,7 +349,10 @@ fn location_frequency_counts_and_orders_each_users_locations() {
         } else {
             frequency_rank_indexed_impl(la, ln, indices, ends, mask).unwrap()
         };
-        assert_eq!(rank, (lats.clone(), lngs.clone(), ranks.clone(), users.clone()));
+        assert_eq!(
+            rank,
+            (lats.clone(), lngs.clone(), ranks.clone(), users.clone())
+        );
 
         // The predicate variants agree with the mask variants.
         if presorted {
@@ -364,13 +367,11 @@ fn location_frequency_counts_and_orders_each_users_locations() {
             assert_eq!(result, values(true));
             let ranked = frequency_rank_presorted_with_row_validity_impl(la, ln, ends, |_| true);
             assert_eq!(ranked.unwrap(), rank);
-            let locs = location_frequency_locs_for_presorted_with_row_validity_impl(
-                la,
-                ln,
-                ends,
-                |_| true,
-            )
-            .unwrap();
+            let locs =
+                location_frequency_locs_for_presorted_with_row_validity_impl(la, ln, ends, |_| {
+                    true
+                })
+                .unwrap();
             assert_eq!(locs.concat().len(), flat.len());
         } else {
             let data = location_frequency_indexed_impl(la, ln, indices, ends, mask).unwrap();
@@ -593,7 +594,8 @@ fn the_mobility_network_counts_moves_between_usable_points() {
     // Masking the first b leaves user 0 with a a b b c.
     let mask = [true, false, true, true, true, true, true, true, true];
     let masked =
-        individual_mobility_network_presorted_impl(&lats, &lngs, &ends, false, Some(&mask)).unwrap();
+        individual_mobility_network_presorted_impl(&lats, &lngs, &ends, false, Some(&mask))
+            .unwrap();
     assert_eq!(masked.0, [1.0, 2.0]);
     assert_eq!(masked.2, [2.0, 3.0]);
     assert_eq!(masked.4, [1, 1]);

@@ -17,8 +17,16 @@ fn mean_square_displacement_averages_each_users_displacement_after_the_delay() {
     let indices = [0, 1, 2, 3, 4, 5, 6, 7];
     // User 0 ends at 5 degrees, user 1 at 2, user 2 has no usable row.
     let msd = |delta, mask| {
-        mean_square_displacement_indexed_impl(&lats, &lngs, &times, &indices, &[4, 6, 8], delta, mask)
-            .unwrap()
+        mean_square_displacement_indexed_impl(
+            &lats,
+            &lngs,
+            &times,
+            &indices,
+            &[4, 6, 8],
+            delta,
+            mask,
+        )
+        .unwrap()
     };
     close(msd(100.0, None), (25.0 + 4.0) / 2.0 * KM_PER_DEGREE.powi(2));
     close(msd(0.0, None), 0.0);
@@ -43,10 +51,7 @@ fn visitation_distances_are_home_to_location() {
     let (a, b) = split(&homes);
     let (c, d) = split(&places);
     let got = visitation_distances_km(a.clone(), b.clone(), c.clone(), d.clone()).unwrap();
-    close_all(
-        &got,
-        &[KM_PER_DEGREE, distance_km(homes[1], places[1])],
-    );
+    close_all(&got, &[KM_PER_DEGREE, distance_km(homes[1], places[1])]);
     let short = vec![0.0];
     assert!(visitation_distances_km(short.clone(), b.clone(), c.clone(), d.clone()).is_err());
     assert!(visitation_distances_km(a.clone(), b.clone(), short.clone(), d).is_err());
@@ -76,7 +81,10 @@ fn common_part_of_commuters_is_twice_the_shared_flow() {
         common_part_of_commuters(b.clone(), a.clone()).unwrap(),
         2.0 / 16.0,
     );
-    assert_eq!(common_part_of_commuters(Vec::<Edge>::new(), Vec::new()), Ok(0.0));
+    assert_eq!(
+        common_part_of_commuters(Vec::<Edge>::new(), Vec::new()),
+        Ok(0.0)
+    );
 
     let (counts_a, total_a) = sparse_edge_counts(a).unwrap();
     let (counts_b, total_b) = sparse_edge_counts(b).unwrap();
@@ -88,7 +96,10 @@ fn common_part_of_commuters_is_twice_the_shared_flow() {
 
     for weight in [-1.0, f64::NAN, f64::INFINITY] {
         assert!(sparse_edge_counts([(Some(1), Some(2), weight)]).is_err());
-        assert!(common_part_of_commuters([(Some(1), Some(2), 1.0)], [(None::<i32>, None, weight)]).is_err());
+        assert!(
+            common_part_of_commuters([(Some(1), Some(2), 1.0)], [(None::<i32>, None, weight)])
+                .is_err()
+        );
     }
 }
 
@@ -102,7 +113,10 @@ fn common_part_of_commuters_distance_compares_2_km_histograms() {
     assert_eq!(common_part_of_commuters_distance(&a, &[]), 0.0);
     assert_eq!(common_part_of_commuters_distance(&[0.0], &[0.0]), 0.0);
     assert_eq!(common_part_of_commuters_distance(&[f64::NAN], &[1.0]), 0.0);
-    assert_eq!(common_part_of_commuters_distance(&[1.0], &[f64::INFINITY]), 0.0);
+    assert_eq!(
+        common_part_of_commuters_distance(&[1.0], &[f64::INFINITY]),
+        0.0
+    );
 }
 
 /// Area between the two empirical CDFs, integrated piece by piece.

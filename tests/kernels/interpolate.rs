@@ -206,7 +206,12 @@ fn random_walk_displaces_the_linear_point_by_a_seeded_half_normal_step() {
     assert_eq!(&both.0[first.0.len()..], second.0);
 
     walk.step_std_km = 0.0;
-    assert!(fill(&lats, &lngs, &times, &walk).0.iter().all(|&x| x == 10.0));
+    assert!(
+        fill(&lats, &lngs, &times, &walk)
+            .0
+            .iter()
+            .all(|&x| x == 10.0)
+    );
 }
 
 #[test]

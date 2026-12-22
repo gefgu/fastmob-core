@@ -158,7 +158,10 @@ fn time_order_is_validated_overall_and_per_user() {
     assert!(!validate_non_decreasing_timestamps(&long));
 
     // Time may go back between users, not inside one.
-    assert!(validate_non_decreasing_within_ends(&[5, 6, 1, 2], &[2, 2, 4]));
+    assert!(validate_non_decreasing_within_ends(
+        &[5, 6, 1, 2],
+        &[2, 2, 4]
+    ));
     assert!(!validate_non_decreasing_within_ends(&[6, 5, 1, 2], &[2, 4]));
     assert!(!validate_non_decreasing_within_ends(&[1], &[2]));
 }

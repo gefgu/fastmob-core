@@ -39,9 +39,8 @@ fn ends_must_not_decrease_or_pass_the_last_row() {
 fn indexed_ends_are_checked_against_both_lengths() {
     let coords = [0.0; 3];
     assert!(validate_indexed_coord_ends(&coords, &coords, &[2, 0], &[1, 2]).is_ok());
-    let check = |indices: &[usize], ends: &[usize]| {
-        message(validate_indexed_ends(3, indices, ends))
-    };
+    let check =
+        |indices: &[usize], ends: &[usize]| message(validate_indexed_ends(3, indices, ends));
     assert!(check(&[0, 1], &[2, 1]).contains("non-decreasing"));
     assert!(check(&[0, 1], &[3]).contains("index array bounds"));
     assert!(check(&[0, 3], &[2]).contains("coordinate array bounds"));
@@ -49,9 +48,8 @@ fn indexed_ends_are_checked_against_both_lengths() {
     assert!(message(error).contains("same length"));
 
     assert!(validate_indexed_coord_ends_u64(&coords, &coords, &[2, 0], &[2]).is_ok());
-    let check = |indices: &[u64], ends: &[u64]| {
-        message(validate_indexed_ends_u64(3, indices, ends))
-    };
+    let check =
+        |indices: &[u64], ends: &[u64]| message(validate_indexed_ends_u64(3, indices, ends));
     assert!(check(&[0, 1], &[2, 1]).contains("non-decreasing"));
     assert!(check(&[0, 1], &[3]).contains("index array bounds"));
     assert!(check(&[0, 3], &[2]).contains("coordinate array bounds"));
@@ -123,9 +121,12 @@ fn haversine_agrees_with_the_formula() {
     );
     close(haversine_km(0.0, 0.0, 1.0, 0.0), KM_PER_DEGREE);
 
-    let metres = haversine_m_batch(&[paris.0, 0.0], &[paris.1, 0.0], &[london.0, 1.0], &[
-        london.1, 0.0,
-    ])
+    let metres = haversine_m_batch(
+        &[paris.0, 0.0],
+        &[paris.1, 0.0],
+        &[london.0, 1.0],
+        &[london.1, 0.0],
+    )
     .unwrap();
     close_all(
         &metres,

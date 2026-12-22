@@ -203,8 +203,14 @@ fn forcing_instances_reports_every_item_of_every_combination() {
     assert_eq!(result.force_user_indices, [0; 6]);
     close_all(&result.probs, &[1.0; 6]);
     let expected: Vec<(f64, f64)> = [a, a, a, b, a, b].map(centre).to_vec();
-    close_all(&result.force_lats, &expected.iter().map(|p| p.0).collect::<Vec<_>>());
-    close_all(&result.force_lngs, &expected.iter().map(|p| p.1).collect::<Vec<_>>());
+    close_all(
+        &result.force_lats,
+        &expected.iter().map(|p| p.0).collect::<Vec<_>>(),
+    );
+    close_all(
+        &result.force_lngs,
+        &expected.iter().map(|p| p.1).collect::<Vec<_>>(),
+    );
     assert!(result.risks.is_empty() && result.user_indices.is_empty());
 
     // Location summaries stand for no particular row. Items go from least visited up.

@@ -26,13 +26,21 @@ fn trips_collect_the_triplegs_between_activities() {
     // User 1: a leg before any activity.
     let users = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1];
     let kind = [0, 1, 0, 1, 0, 1, 0, 1, 1, 0];
-    let activity = [true, false, false, false, true, false, true, false, false, true];
+    let activity = [
+        true, false, false, false, true, false, true, false, false, true,
+    ];
     let staypoints = [10, -1, 11, -1, 12, -1, 13, -1, -1, 20];
     let triplegs = [-1, 100, -1, 101, -1, 102, -1, 103, 200, -1];
     let started = [0, 10, 20, 30, 40, 50, 60, 70, 5, 6];
     let finished = [10, 20, 30, 40, 50, 60, 70, 80, 6, 9];
     let trips = trips_from_timeline_impl(
-        &users, &kind, &activity, &staypoints, &triplegs, &started, &finished,
+        &users,
+        &kind,
+        &activity,
+        &staypoints,
+        &triplegs,
+        &started,
+        &finished,
     )
     .unwrap();
     assert_eq!(trips.uid_codes, [0, 0, 0, 1]);
@@ -43,8 +51,16 @@ fn trips_collect_the_triplegs_between_activities() {
     assert_eq!(trips.tripleg_offsets, [0, 2, 3, 4, 5]);
     assert_eq!(trips.tripleg_ids, [100, 101, 102, 103, 200]);
     assert!(
-        trips_from_timeline_impl(&users, &kind, &activity, &staypoints, &triplegs, &started, &[])
-            .is_err()
+        trips_from_timeline_impl(
+            &users,
+            &kind,
+            &activity,
+            &staypoints,
+            &triplegs,
+            &started,
+            &[]
+        )
+        .is_err()
     );
 }
 
@@ -59,8 +75,8 @@ fn a_tour_returns_to_its_starting_location() {
     let finished = [11, 21, 31, 41, 51, 61, 71];
     let origin = [1, 2, 3, 4, 6, NONE, 1];
     let destination = [2, 3, 1, 5, 6, 1, 2];
-    let tours = tours_from_trips_impl(&users, &ids, &started, &finished, &origin, &destination)
-        .unwrap();
+    let tours =
+        tours_from_trips_impl(&users, &ids, &started, &finished, &origin, &destination).unwrap();
     assert_eq!(tours.uid_codes, [0, 0]);
     assert_eq!(tours.location_ids, [1, 6]);
     assert_eq!(tours.started_at_us, [10, 50]);

@@ -27,7 +27,10 @@ fn repetition_lowers_the_entropy() {
     let cycle: Vec<u32> = (0..64).map(|i| i % 4).collect();
     let distinct: Vec<u32> = (0..64).collect();
     let value = entropy(&cycle, false);
-    assert!(value > 0.0 && value < 0.25 * entropy(&distinct, false), "{value}");
+    assert!(
+        value > 0.0 && value < 0.25 * entropy(&distinct, false),
+        "{value}"
+    );
     assert!(entropy(&cycle, true) < 0.1);
     // Only equality of the ids matters.
     let renamed: Vec<u32> = cycle.iter().map(|&x| 1000 - 7 * x).collect();
