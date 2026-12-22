@@ -83,6 +83,7 @@ pub fn weighted_choice_excluding(
 /// Draws from a cumulative gravity row until `allowed` accepts a location, a few times at
 /// most. `None` if the row has no positive finite mass or every attempt was rejected; callers
 /// then list the allowed locations with [`collect_row_candidates`].
+#[inline(always)]
 pub(crate) fn sample_allowed_from_row(
     rng: &mut impl Rng,
     row: &[f64],
@@ -102,6 +103,7 @@ pub(crate) fn sample_allowed_from_row(
 
 /// Fills `candidates` with the allowed locations of a cumulative row that have positive weight,
 /// and `cdf` with their cumulative weights.
+#[inline(always)]
 pub(crate) fn collect_row_candidates(
     row: &[f64],
     allowed: impl Fn(usize) -> bool,

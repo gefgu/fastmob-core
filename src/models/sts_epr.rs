@@ -54,6 +54,10 @@ impl DiaryState {
 }
 
 /// Everything one agent mutates during a window, so agents can run in parallel.
+///
+/// Aligned to a cache line: neighbours are written by different threads, and the unaligned
+/// layout measured slower.
+#[repr(align(64))]
 struct AgentParData {
     rng: Xoshiro256PlusPlus,
     diary: DiaryState,
@@ -153,7 +157,7 @@ fn sts_epr_choose_location_local(
     }
 
     let actions = draw_action_order(rng, agents[agent].s, rho, gamma, alpha);
-    let location = actions.into_iter().find_map(|action| match action {
+    let mut run = |action: Action| match action {
         Action::SocialExploration | Action::SocialReturn => {
             let mode = match action {
                 Action::SocialExploration => SocialMode::Exploration,
@@ -183,7 +187,10 @@ fn sts_epr_choose_location_local(
             scratch,
         ),
         Action::IndividualReturn => make_individual_return(agent, agents, rng, scratch),
-    });
+    };
+    let location = run(actions[0])
+        .or_else(|| run(actions[1]))
+        .or_else(|| run(actions[2]));
 
     location.unwrap_or(agents[agent].current_location)
 }

@@ -133,6 +133,7 @@ pub(crate) fn cosine_similarity_sparse(
 
 /// Draws a candidate with probability proportional to its weight; `cdf` holds the cumulative
 /// weights of `candidates`, which must not be empty.
+#[inline(always)]
 pub(crate) fn cdf_sample(rng: &mut impl Rng, candidates: &[usize], cdf: &[f64]) -> usize {
     let total = cdf[cdf.len() - 1];
     let threshold = rng.gen_range(0.0_f64..1.0) * total;
@@ -359,7 +360,7 @@ pub(crate) fn choose_location_geosim(
 ) -> usize {
     let actions = draw_action_order(rng, agents[agent].s, rho, gamma, alpha);
     let edges = graph.edge_range(agent);
-    let location = actions.into_iter().find_map(|action| match action {
+    let mut run = |action: Action| match action {
         Action::SocialExploration | Action::SocialReturn => {
             let mode = match action {
                 Action::SocialExploration => SocialMode::Exploration,
@@ -382,7 +383,10 @@ pub(crate) fn choose_location_geosim(
             make_individual_exploration(agent, agents, n_locations, rng, scratch)
         }
         Action::IndividualReturn => make_individual_return(agent, agents, rng, scratch),
-    });
+    };
+    let location = run(actions[0])
+        .or_else(|| run(actions[1]))
+        .or_else(|| run(actions[2]));
 
     location.unwrap_or(agents[agent].current_location)
 }
@@ -400,8 +404,16 @@ pub(crate) fn apply_pending_moves(
     out_lats: &mut Vec<f64>,
     out_lngs: &mut Vec<f64>,
 ) {
-    let (mut apply, keep): (Vec<PendingMove>, Vec<PendingMove>) =
-        pending.drain(..).partition(|mv| mv.timestamp <= cutoff_ts);
+    // Not `Iterator::partition`: this runs once per step, and preallocating `keep` matters.
+    let mut keep = Vec::with_capacity(pending.len());
+    let mut apply = Vec::new();
+    for mv in pending.drain(..) {
+        if mv.timestamp <= cutoff_ts {
+            apply.push(mv);
+        } else {
+            keep.push(mv);
+        }
+    }
     apply.sort_by_key(|m| (m.timestamp, m.agent));
     for mv in apply {
         agents[mv.agent].visit(mv.location);
