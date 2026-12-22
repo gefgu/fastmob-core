@@ -1425,11 +1425,8 @@ mod tests {
     }
     #[test]
     fn sample_expected_degree_edges_matches_theoretical_probabilities() {
-        // Empirical acceptance-frequency check for the Miller-Hagberg
-        // sampler against the exact per-pair Bernoulli(d_u*d_v/sum) model it
-        // replaces the naive O(n^2) loop for -- a wrong node/position
-        // mapping, counting-sort bug, or skip/thinning bug would shift these
-        // frequencies even though it might still "look like a graph".
+        // The sampler must include each pair with the same frequency as the direct model,
+        // Bernoulli(d_u * d_v / sum), which mistakes in its skipping or node mapping would shift.
         let node_count = 12;
         let degree = [8usize, 6, 6, 5, 4, 3, 3, 2, 2, 1, 1, 1];
         let sum: usize = degree.iter().sum();

@@ -328,10 +328,7 @@ mod tests {
         assert_eq!(src, vec![1]);
     }
 
-    // location codes: home=0, shop=1 (matches
-    // `test_impute_gaps_fills_missing_nighttime_slice_with_home_anchor` /
-    // `test_impute_gaps_leaves_missing_slice_absent_without_anchor` in
-    // tests/correctness/individual/test_intermittance.py).
+    // Location codes: home = 0, shop = 1.
     const HOME: u32 = 0;
     const SHOP: u32 = 1;
 
@@ -341,18 +338,9 @@ mod tests {
 
     #[test]
     fn imputation_fills_nighttime_gap_with_home_anchor() {
-        // Row 0: home, 02:00-02:05 -> slices 02:00, 02:05.
-        // Row 1: shop, 02:15-02:15 -> slice 02:15.
-        // Gap at 02:10 (hour 2, Home window); observed home count (2) beats
-        // shop count (1) in that window, so 02:10 is imputed as home.
-        // Compressed into 3 runs, not 2: the very first `home` slice
-        // (02:00) is this user's first-ever occurrence of `home` --
-        // "exploration" -- and must stay its own run even though 02:05 and
-        // the imputed 02:10 (both "return", already-seen `home`) compress
-        // together into a second run. Matches
-        // `test_impute_gaps_fills_missing_nighttime_slice_with_home_anchor`'s
-        // expected mean_exploration=1.0/mean_return=2.0 in
-        // tests/correctness/individual/test_intermittance.py.
+        // Home at 02:00-02:05 and shop at 02:15. The 02:10 gap is in the home window, where home
+        // has the most marks. The first home mark (exploration) stays apart from the two later
+        // ones (returns), giving three runs.
         let start = vec![ms(2, 0), ms(2, 15)];
         let end = vec![ms(2, 5), ms(2, 15)];
         let location_codes = vec![HOME, SHOP];
@@ -373,11 +361,7 @@ mod tests {
 
     #[test]
     fn imputation_leaves_gap_absent_outside_anchor_windows() {
-        // Same shape, but at 08:00/08:15 -- hour 8 is in none of the three
-        // anchor windows, so the 08:10 gap stays unfilled. 08:00 (first-ever
-        // `home`, exploration) and 08:05 (return) still can't merge -- same
-        // explore/return split as above, just with no compression benefit
-        // here since 08:05 has no further same-state neighbor to absorb.
+        // As above at 08:00, which is in no anchor window: the 08:10 gap stays.
         let start = vec![ms(8, 0), ms(8, 15)];
         let end = vec![ms(8, 5), ms(8, 15)];
         let location_codes = vec![HOME, SHOP];
@@ -398,14 +382,8 @@ mod tests {
 
     #[test]
     fn long_run_across_a_gap_compresses_to_a_single_return_record() {
-        // Two home observations three days apart; every home-window slice
-        // (hours 2-5) in between gets imputed as home, uninterrupted by any
-        // other location. The very first slice (day 0, 02:00) is `home`'s
-        // first-ever occurrence (exploration, run length 1); every
-        // subsequent home slice across the whole 3-day span is "return" and
-        // compresses into ONE run -- this is the actual memory-blowup fix:
-        // hundreds of slices collapsing to a single row instead of one row
-        // per 5-minute slice.
+        // Two home stays three days apart: every home-window mark in between is imputed, and all
+        // but the very first (exploration) compress into one run.
         let three_days_ms = 3 * 24 * HOUR_MS;
         let start = vec![ms(2, 0), three_days_ms + ms(2, 0)];
         let end = vec![ms(2, 0), three_days_ms + ms(2, 0)];

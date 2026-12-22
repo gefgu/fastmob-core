@@ -136,12 +136,8 @@ mod tests {
         let lngs_a = vec![0.0, 0.1, 0.0, -0.1];
         let sig_a = distance_geometry_signature(&lats_a, &lngs_a, 4).unwrap();
 
-        // Same shape, translated by a small fixed offset. A true sphere
-        // isn't flat, so Haversine-based chord ratios are only
-        // *approximately* translation-invariant (exact only in the flat-
-        // plane limit); a small offset keeps that distortion negligible,
-        // unlike a large latitude shift which visibly changes the km-per-
-        // degree-longitude scale.
+        // On a sphere the signature is only approximately translation invariant, so the offset is
+        // small.
         let lats_b: Vec<f64> = lats_a.iter().map(|v| v + 1.0).collect();
         let lngs_b: Vec<f64> = lngs_a.iter().map(|v| v + 2.0).collect();
         let sig_b = distance_geometry_signature(&lats_b, &lngs_b, 4).unwrap();
