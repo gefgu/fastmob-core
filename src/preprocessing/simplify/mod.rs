@@ -136,12 +136,12 @@ pub fn simplify_trajectory_impl(
 
 /// [`simplify_trajectory_impl`] for indexed input. Null and non-finite rows are dropped.
 ///
-/// `sorted_indices` must list each row at most once: users are written from several threads, so
-/// a repeated row is a data race. Only debug builds check this.
+/// `sorted_indices` should list each row at most once. A row listed for two users gets the flag
+/// of whichever thread writes last, so its value is unspecified; debug builds panic instead.
 ///
 /// # Panics
 ///
-/// If an index is not a row of `latitudes`.
+/// If an index is not a row of `latitudes`, or `valid_rows` does not have one entry per row.
 pub fn simplify_trajectory_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],

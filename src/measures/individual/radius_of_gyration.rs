@@ -4,7 +4,7 @@
 use rayon::prelude::*;
 
 use crate::utils::haversine::EARTH_RADIUS_KM;
-use crate::utils::helpers::{is_valid_point, user_range};
+use crate::utils::helpers::{assert_mask_len, is_valid_point, user_range};
 
 /// Radius of gyration of the points at `rows`; 0 if there are none.
 ///
@@ -93,7 +93,8 @@ pub fn radius_of_gyration_presorted_impl(
 ///
 /// # Panics
 ///
-/// Nothing is checked: `indices`, `ends` and `valid_rows` must be consistent with the columns.
+/// If `valid_rows` does not have one entry per row. `indices` and `ends` are not checked up
+/// front: they must be consistent with the columns.
 pub fn radius_of_gyration_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -101,6 +102,7 @@ pub fn radius_of_gyration_indexed_impl(
     ends: &[usize],
     valid_rows: Option<&[bool]>,
 ) -> (Vec<f64>, Vec<bool>) {
+    assert_mask_len(valid_rows, latitudes.len());
     let mut valid_indices = Vec::new();
     let mut valid_ranges = Vec::with_capacity(ends.len());
     let mut validity = Vec::with_capacity(ends.len());

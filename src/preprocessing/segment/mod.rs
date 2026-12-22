@@ -10,12 +10,14 @@ pub mod stop;
 pub mod value_change;
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use rayon::prelude::*;
 
 use crate::constants::NULL_SENTINEL;
 use crate::utils::helpers::{
-    debug_assert_unique_indices, is_valid_point, par_for_each_range_mut, user_range,
+    assert_mask_len, debug_assert_unique_indices, is_valid_point, par_for_each_range_mut,
+    user_range,
 };
 
 /// A timestamp column a kernel can read without converting it first: `f64` seconds or `i64`
@@ -257,12 +259,12 @@ pub fn segment_trajectory_impl<T: Timestamp>(
 /// Null and non-finite rows are hidden from the criterion but still labelled, with the id of the
 /// user's previous usable row (0 if there is none).
 ///
-/// `sorted_indices` must list each row at most once: users are written from several threads, so
-/// a repeated row is a data race. Only debug builds check this.
+/// `sorted_indices` should list each row at most once. A row listed for two users gets the id of
+/// whichever thread writes last, so its value is unspecified; debug builds panic instead.
 ///
 /// # Panics
 ///
-/// If an index is not a row of `latitudes`.
+/// If an index is not a row of `latitudes`, or `valid_rows` does not have one entry per row.
 #[allow(clippy::too_many_arguments)]
 pub fn segment_trajectory_indexed_impl<T: Timestamp>(
     latitudes: &[f64],
@@ -278,12 +280,13 @@ pub fn segment_trajectory_indexed_impl<T: Timestamp>(
     debug_assert_unique_indices(n, sorted_indices);
     debug_assert_eq!(longitudes.len(), n);
     debug_assert_eq!(timestamps.len(), n);
-    debug_assert!(valid_rows.is_none_or(|valid| valid.len() == n));
+    assert_mask_len(valid_rows, n);
     debug_assert!(bucket_ids.is_none_or(|ids| ids.len() == n));
 
-    let mut global_out = vec![0u32; n];
+    // Atomics let threads write to scattered rows without `unsafe`, even if the caller repeats
+    // an index. A relaxed store costs the same as a plain one.
+    let global_out: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
 
-    let out_addr = global_out.as_mut_ptr() as usize;
     // Only the columns the method reads are copied; validity still checks all of them.
     let gather_coordinates = config.method.reads_coordinates();
     let gather_times = config.method.reads_times();
@@ -322,8 +325,6 @@ pub fn segment_trajectory_indexed_impl<T: Timestamp>(
             if bucket_ids.is_some() {
                 bucket_buf.reserve(user_len);
             }
-            let out_ptr = out_addr as *mut u32;
-
             let mut valid_count = 0usize;
             for &idx in user_indices {
                 let is_valid =
@@ -361,19 +362,12 @@ pub fn segment_trajectory_indexed_impl<T: Timestamp>(
                     last_id = valid_ids[valid_pos];
                     valid_pos += 1;
                 }
-                // A row that `valid_rows` marks null is never read, so check the index here.
-                assert!(idx < n, "row index {idx} is out of bounds for {n} rows");
-                // SAFETY: `idx` is inside `global_out` (checked above). No other thread writes
-                // this slot, provided the caller lists each row once in `sorted_indices`; only
-                // debug builds check that (`debug_assert_unique_indices`).
-                unsafe {
-                    *out_ptr.add(idx) = last_id;
-                }
+                global_out[idx].store(last_id, Ordering::Relaxed);
             }
         },
     );
 
-    global_out
+    global_out.into_iter().map(AtomicU32::into_inner).collect()
 }
 
 #[cfg(test)]
@@ -461,23 +455,47 @@ mod tests {
         )
     }
 
-    /// A null row is never read, so only the check before the write catches one past the end.
-    /// Debug builds stop earlier, in `debug_assert_unique_indices`, with the same words.
-    #[test]
-    #[should_panic(expected = "out of bounds for 1 rows")]
-    fn a_null_row_past_the_end_is_not_written() {
-        let idx = 1 << 20;
-        let valid = vec![false; idx + 1];
+    fn segment_indices(rows: &[usize], ends: &[usize], valid: Option<&[bool]>) -> Vec<u32> {
         segment_trajectory_indexed_impl(
-            &[0.0],
-            &[0.0],
-            &[0.0],
-            &[idx],
-            &[1],
-            Some(&valid),
+            &[0.0; 4],
+            &[0.0; 4],
+            &[0.0, 1.0, 9000.0, 9001.0],
+            rows,
+            ends,
+            valid,
             None,
             &config(SegmentMethod::ObservationGap),
-        );
+        )
+    }
+
+    /// A row hidden by `valid_rows` is still labelled, so the write needs its own bounds check.
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn an_index_past_the_end_is_not_written() {
+        segment_indices(&[1 << 20], &[1], None);
+    }
+
+    #[test]
+    #[should_panic(expected = "valid_rows and coordinates must have the same length")]
+    fn a_mask_longer_than_the_rows_is_rejected() {
+        segment_indices(&[0], &[1], Some(&[true; 5]));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "appears more than once")]
+    fn debug_builds_reject_a_repeated_index() {
+        segment_indices(&[0, 0], &[1, 2], None);
+    }
+
+    /// Release builds do not check, so two users write the same row: allowed, and harmless.
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn a_repeated_index_is_not_undefined_behaviour() {
+        let rows: Vec<usize> = (0..4000).map(|i| i % 4).collect();
+        let ends: Vec<usize> = (1..=1000).map(|u| u * 4).collect();
+        // Every user writes the same ids, split at the long gap.
+        assert_eq!(segment_indices(&rows, &ends, None), [0, 0, 1, 1]);
     }
 
     #[test]

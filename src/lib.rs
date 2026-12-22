@@ -38,3 +38,6 @@ pub mod privacy;
 pub mod social;
 pub mod trajectory;
 pub mod utils;
+
+#[cfg(test)]
+mod valid_rows_tests;

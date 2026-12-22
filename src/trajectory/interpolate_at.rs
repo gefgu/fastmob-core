@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use std::str::FromStr;
 
 use super::{gather_valid_points, validate_times_len};
-use crate::utils::helpers::user_range;
+use crate::utils::helpers::{user_range, validate_mask};
 use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 
 /// How to estimate a position between two recorded points.
@@ -123,6 +123,7 @@ pub fn interpolate_at_indexed_impl(
 ) -> PositionQueryResult {
     validate_indexed_coord_ends(latitudes, longitudes, sorted_indices, ends)?;
     validate_times_len(latitudes, timestamps_s)?;
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
 
     let per_user: Vec<(Vec<f64>, Vec<f64>, Vec<bool>)> = (0..ends.len())
         .into_par_iter()

@@ -284,6 +284,13 @@ pub(crate) fn validate_mask(
     Ok(())
 }
 
+/// [`validate_mask`] against the coordinate columns, for kernels that do not return a `Result`.
+pub(crate) fn assert_mask_len(valid_rows: Option<&[bool]>, rows: usize) {
+    if let Err(message) = validate_mask(valid_rows, rows, "coordinates") {
+        panic!("{message}");
+    }
+}
+
 /// `true` if row `idx` is not null and has finite coordinates.
 pub(crate) fn is_valid_point(
     latitudes: &[f64],

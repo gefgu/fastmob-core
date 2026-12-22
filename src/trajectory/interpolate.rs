@@ -15,7 +15,7 @@ use geo::{Destination, Haversine, Point};
 use super::{gather_valid_points, validate_times_len};
 use crate::constants::SECONDS_PER_HOUR;
 use crate::utils::haversine::haversine_km;
-use crate::utils::helpers::user_range;
+use crate::utils::helpers::{user_range, validate_mask};
 use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 
 /// How the position of an inserted point is estimated.
@@ -346,6 +346,7 @@ pub fn interpolate_trajectory_indexed_impl(
 ) -> InterpolationResult {
     validate_indexed_coord_ends(latitudes, longitudes, sorted_indices, ends)?;
     validate_times_len(latitudes, timestamps_s)?;
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
 
     let per_user: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = (0..ends.len())
         .into_par_iter()

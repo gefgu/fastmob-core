@@ -2,10 +2,13 @@
 //!
 //! The kernel itself only sees one user's `(lats, lngs, times)` and fills that user's flags.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rayon::prelude::*;
 
 use crate::utils::helpers::{
-    debug_assert_unique_indices, is_valid_point, par_for_each_range_mut, user_range,
+    assert_mask_len, debug_assert_unique_indices, is_valid_point, par_for_each_range_mut,
+    user_range,
 };
 
 /// Runs `flag_user` on every `(start, end)` range. Rows outside all ranges are kept.
@@ -36,12 +39,12 @@ pub(super) fn keep_mask_for_ranges(
 ///
 /// Null and non-finite rows are dropped without being shown to `flag_user`.
 ///
-/// `sorted_indices` must list each row at most once: users are written from several threads, so
-/// a repeated row is a data race. Only debug builds check this.
+/// `sorted_indices` should list each row at most once. A row listed for two users gets the flag
+/// of whichever thread writes last, so its value is unspecified; debug builds panic instead.
 ///
 /// # Panics
 ///
-/// If an index is not a row of `latitudes`.
+/// If an index is not a row of `latitudes`, or `valid_rows` does not have one entry per row.
 pub(super) fn keep_mask_for_indexed(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -55,10 +58,11 @@ pub(super) fn keep_mask_for_indexed(
     debug_assert_unique_indices(n, sorted_indices);
     debug_assert_eq!(longitudes.len(), n);
     debug_assert_eq!(timestamps_s.len(), n);
-    debug_assert!(valid_rows.is_none_or(|valid| valid.len() == n));
+    assert_mask_len(valid_rows, n);
 
-    let mut mask = vec![true; n];
-    let mask_addr = mask.as_mut_ptr() as usize;
+    // Atomics let threads write to scattered rows without `unsafe`, even if the caller repeats
+    // an index. A relaxed store costs the same as a plain one.
+    let mask: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(true)).collect();
     // Buffers holding one user's usable rows, reused by each thread.
     let buffers = || {
         (
@@ -76,14 +80,7 @@ pub(super) fn keep_mask_for_indexed(
             if range.is_empty() {
                 return;
             }
-            let set_flag = |idx: usize, flag: bool| {
-                // A row that `valid_rows` marks null is never read, so check the index here.
-                assert!(idx < n, "row index {idx} is out of bounds for {n} rows");
-                // SAFETY: `idx` is inside `mask` (checked above). No other thread writes this
-                // slot, provided the caller lists each row once in `sorted_indices`; only debug
-                // builds check that (`debug_assert_unique_indices`).
-                unsafe { *(mask_addr as *mut bool).add(idx) = flag }
-            };
+            let set_flag = |idx: usize, flag: bool| mask[idx].store(flag, Ordering::Relaxed);
 
             rows.clear();
             lats.clear();
@@ -110,28 +107,59 @@ pub(super) fn keep_mask_for_indexed(
             }
         },
     );
-    mask
+    mask.into_iter().map(AtomicBool::into_inner).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::keep_mask_for_indexed;
 
-    /// A null row is never read, so only the check before the write catches one past the end.
-    /// Debug builds stop earlier, in `debug_assert_unique_indices`, with the same words.
-    #[test]
-    #[should_panic(expected = "out of bounds for 1 rows")]
-    fn a_null_row_past_the_end_is_not_written() {
-        let idx = 1 << 20;
-        let valid = vec![false; idx + 1];
+    /// Flags every usable row `false`, so a written flag differs from the initial one.
+    fn drop_all(rows: &[usize], ends: &[usize], valid: Option<&[bool]>) -> Vec<bool> {
+        let zeros = [0.0; 4];
         keep_mask_for_indexed(
-            &[0.0],
-            &[0.0],
-            &[0.0],
-            &[idx],
-            &[1],
-            Some(&valid),
-            |_, _, _, _| {},
-        );
+            &zeros,
+            &zeros,
+            &zeros,
+            rows,
+            ends,
+            valid,
+            |_, _, _, keep| keep.fill(false),
+        )
+    }
+
+    /// A null row is flagged without its coordinates being read.
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn an_index_past_the_end_is_not_written() {
+        drop_all(&[1 << 20], &[1], None);
+    }
+
+    #[test]
+    #[should_panic(expected = "valid_rows and coordinates must have the same length")]
+    fn a_mask_longer_than_the_rows_is_rejected() {
+        drop_all(&[0], &[1], Some(&[true; 5]));
+    }
+
+    #[test]
+    #[should_panic(expected = "valid_rows and coordinates must have the same length")]
+    fn a_mask_shorter_than_the_rows_is_rejected() {
+        drop_all(&[0], &[1], Some(&[true; 3]));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "appears more than once")]
+    fn debug_builds_reject_a_repeated_index() {
+        drop_all(&[0, 0], &[1, 2], None);
+    }
+
+    /// Release builds do not check, so two users write the same row: allowed, and harmless.
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn a_repeated_index_is_not_undefined_behaviour() {
+        let rows: Vec<usize> = (0..4000).map(|i| i % 4).collect();
+        let ends: Vec<usize> = (1..=1000).map(|u| u * 4).collect();
+        assert_eq!(drop_all(&rows, &ends, None), [false; 4]);
     }
 }

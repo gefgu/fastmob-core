@@ -7,7 +7,7 @@ use geo::{Distance, Haversine, Point};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-use crate::utils::helpers::{is_valid_point, user_range};
+use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
 use crate::utils::{validate_coord_ends, validate_coord_ranges, validate_indexed_coord_ends};
 
 /// A distinct coordinate pair visited by a user.
@@ -121,10 +121,6 @@ pub fn k_radius_of_gyration_km(
 
 /// k-radius of gyration per user through `indices`. Rows that are null or have a non-finite
 /// coordinate or timestamp are skipped.
-///
-/// # Panics
-///
-/// `valid_rows`, when given, must cover every coordinate row; its length is not checked.
 pub fn k_radius_of_gyration_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -136,6 +132,7 @@ pub fn k_radius_of_gyration_indexed_impl(
 ) -> Result<Vec<f64>, String> {
     validate_indexed_coord_ends(latitudes, longitudes, indices, ends)?;
     validate_timestamps(timestamps, latitudes.len())?;
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
 
     Ok((0..ends.len())
         .into_par_iter()

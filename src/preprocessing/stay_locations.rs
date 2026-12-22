@@ -4,7 +4,7 @@
 use rayon::prelude::*;
 
 use crate::utils::haversine::{haversine_km, speed_kmh};
-use crate::utils::helpers::{is_valid_point, median_slice_in_place, user_range};
+use crate::utils::helpers::{assert_mask_len, is_valid_point, median_slice_in_place, user_range};
 
 /// `(lats, lngs, entry_times_s, leaving_times_s, user_range_idx)`, one entry per stop.
 pub type StayLocationsBatchResult = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<usize>);
@@ -300,6 +300,7 @@ pub fn detect_stay_locations_batch_indexed_impl(
     min_speed_kmh: f64,
     include_last: bool,
 ) -> StayLocationsBatchResult {
+    assert_mask_len(valid_rows, latitudes.len());
     let per_user_stops: Vec<Vec<Stop>> = (0..ends.len())
         .into_par_iter()
         .map(|i| {

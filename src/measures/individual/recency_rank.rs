@@ -6,7 +6,7 @@
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 
-use crate::utils::helpers::{is_valid_point, user_range};
+use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
 use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 
 type RecencyRankData = (Vec<f64>, Vec<f64>, Vec<usize>, Vec<usize>);
@@ -74,6 +74,7 @@ fn recency_rank_locs_for_indexed(
     valid_rows: Option<&[bool]>,
 ) -> Result<Vec<Vec<(f64, f64)>>, String> {
     validate_indexed_coord_ends(latitudes, longitudes, indices, ends)?;
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
 
     Ok((0..ends.len())
         .into_par_iter()
@@ -93,6 +94,7 @@ fn recency_rank_locs_for_presorted(
     valid_rows: Option<&[bool]>,
 ) -> Result<Vec<Vec<(f64, f64)>>, String> {
     validate_coord_ends(latitudes, longitudes, ends)?;
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
 
     Ok((0..ends.len())
         .into_par_iter()
@@ -137,10 +139,6 @@ pub fn recency_rank_indexed_values_impl(
 }
 
 /// [`recency_rank_indexed_values_impl`] for presorted input.
-///
-/// # Panics
-///
-/// `valid_rows`, when given, must cover every coordinate row; its length is not checked.
 pub fn recency_rank_presorted_impl(
     latitudes: &[f64],
     longitudes: &[f64],

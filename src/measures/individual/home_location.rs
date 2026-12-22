@@ -4,7 +4,7 @@
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-use crate::utils::helpers::{is_valid_point, user_range};
+use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
 use crate::utils::{validate_coord_ends, validate_coord_ranges, validate_indexed_coord_ends};
 
 /// `(home_lats, home_lngs)`, one entry per user; NaN for users with no usable row.
@@ -123,10 +123,6 @@ pub fn home_location_from_ends_impl(
 }
 
 /// [`home_location_from_ends_impl`] through `indices`, skipping null and non-finite rows.
-///
-/// # Panics
-///
-/// `valid_rows`, when given, must cover every coordinate row; its length is not checked.
 pub fn home_location_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -138,6 +134,7 @@ pub fn home_location_indexed_impl(
     valid_rows: Option<&[bool]>,
 ) -> Result<HomeResults, String> {
     validate_indexed_coord_ends(latitudes, longitudes, indices, ends)?;
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
     if hours.len() != latitudes.len() {
         return Err("hours, latitudes, and longitudes must have the same length".to_string());
     }

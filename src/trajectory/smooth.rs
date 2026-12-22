@@ -15,7 +15,7 @@ use super::{gather_valid_points, validate_times_len};
 use crate::utils::haversine::{
     local_planar_km_params, project_local_planar_km_with_params, unproject_local_planar_km,
 };
-use crate::utils::helpers::user_range;
+use crate::utils::helpers::{user_range, validate_mask};
 use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 
 /// Smoothing algorithm.
@@ -312,6 +312,7 @@ pub fn smooth_trajectory_indexed_impl(
 ) -> SmoothResult {
     validate_indexed_coord_ends(latitudes, longitudes, sorted_indices, ends)?;
     validate_times_len(latitudes, timestamps_s)?;
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
 
     let n = latitudes.len();
     let per_user: Vec<(Vec<usize>, Vec<f64>, Vec<f64>)> = (0..ends.len())

@@ -387,21 +387,31 @@ macro_rules! with_divisor {
 // Grouping and the parallel scatter
 // ---------------------------------------------------------------------------
 
+/// Whether a `u64` buffer can be reused as an `AtomicU64` one. Not on 32-bit x86, where `u64`
+/// is 4-byte aligned and `AtomicU64` 8-byte aligned.
+const SAME_U64_LAYOUT: bool = align_of::<u64>() == align_of::<AtomicU64>();
+
 /// A zeroed buffer that threads can write to at data-dependent positions without raw pointers.
 /// Each slot is written once, so `Relaxed` stores (plain stores) are enough.
 fn zeroed_atomic_u64(len: usize) -> Vec<AtomicU64> {
+    if !SAME_U64_LAYOUT {
+        return (0..len).map(|_| AtomicU64::new(0)).collect();
+    }
     let zeros = vec![0u64; len];
     let (pointer, length, capacity) = {
         let mut zeros = std::mem::ManuallyDrop::new(zeros);
         (zeros.as_mut_ptr(), zeros.len(), zeros.capacity())
     };
-    // SAFETY: `AtomicU64` has the same size and alignment as `u64`, so the allocation is valid
-    // to use and free with the new element type.
+    // SAFETY: `AtomicU64` has the same size as `u64` and, checked above, the same alignment, so
+    // the allocation is valid to use and free with the new element type.
     unsafe { Vec::from_raw_parts(pointer.cast::<AtomicU64>(), length, capacity) }
 }
 
 /// Turns the atomics back into plain integers.
 fn atomics_into_u64(values: Vec<AtomicU64>) -> Vec<u64> {
+    if !SAME_U64_LAYOUT {
+        return values.into_iter().map(AtomicU64::into_inner).collect();
+    }
     let (pointer, length, capacity) = {
         let mut values = std::mem::ManuallyDrop::new(values);
         (values.as_mut_ptr(), values.len(), values.capacity())
@@ -668,6 +678,13 @@ pub fn time_ordered_indices_for_u32_codes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zeroed_atomic_buffer_round_trips_to_plain_integers() {
+        let atomics = zeroed_atomic_u64(3);
+        atomics[1].store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(atomics_into_u64(atomics), [0, u64::MAX, 0]);
+    }
 
     #[test]
     fn finds_the_boundaries_of_every_equal_run() {

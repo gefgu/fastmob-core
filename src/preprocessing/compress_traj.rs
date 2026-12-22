@@ -4,7 +4,7 @@
 use rayon::prelude::*;
 
 use crate::utils::haversine::haversine_km;
-use crate::utils::helpers::{is_valid_point, median_slice_in_place, user_range};
+use crate::utils::helpers::{assert_mask_len, is_valid_point, median_slice_in_place, user_range};
 
 /// `(first_row_of_each_group, median_latitudes, median_longitudes)`.
 pub type CompressRepresentatives = (Vec<usize>, Vec<f64>, Vec<f64>);
@@ -148,6 +148,7 @@ pub fn compress_trajectory_representatives_indexed_impl(
     valid_rows: Option<&[bool]>,
     spatial_radius_km: f64,
 ) -> CompressRepresentatives {
+    assert_mask_len(valid_rows, lats.len());
     let per_user_rows: Vec<Vec<CompressRepresentativeRow>> = (0..ends.len())
         .into_par_iter()
         .map(|i| {

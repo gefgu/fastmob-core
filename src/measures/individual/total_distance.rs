@@ -4,7 +4,7 @@ use rayon::prelude::*;
 
 use super::valid_points;
 use crate::utils::haversine::{adjacent_haversine_sum_km, haversine_km};
-use crate::utils::helpers::user_range;
+use crate::utils::helpers::{user_range, validate_mask};
 use crate::utils::{validate_coord_ends, validate_coord_ranges, validate_indexed_coord_ends};
 
 /// Distance travelled in km within each `(start, end)` range; 0 for fewer than two points.
@@ -51,10 +51,6 @@ pub fn total_distance_presorted_impl(
 }
 
 /// [`total_distance_presorted_impl`] through `indices`, skipping invalid points.
-///
-/// # Panics
-///
-/// `valid_rows`, when given, must cover every coordinate row; its length is not checked.
 pub fn total_distance_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -63,6 +59,7 @@ pub fn total_distance_indexed_impl(
     valid_rows: Option<&[bool]>,
 ) -> Result<Vec<f64>, String> {
     validate_indexed_coord_ends(latitudes, longitudes, indices, ends)?;
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
 
     let results: Vec<f64> = (0..ends.len())
         .into_par_iter()

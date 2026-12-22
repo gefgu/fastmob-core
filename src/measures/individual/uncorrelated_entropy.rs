@@ -4,7 +4,7 @@
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-use crate::utils::helpers::{is_valid_point, user_range};
+use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
 use crate::utils::validate_indexed_coord_ends;
 
 /// Entropy of each user. With `normalize`, divided by `log2` of the number of locations.
@@ -17,6 +17,7 @@ pub fn uncorrelated_entropy_indexed_impl(
     valid_rows: Option<&[bool]>,
 ) -> Result<Vec<f64>, String> {
     validate_indexed_coord_ends(latitudes, longitudes, indices, ends)?;
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
 
     Ok((0..ends.len())
         .into_par_iter()

@@ -1,7 +1,7 @@
 //! Mean square displacement: how far users get from their first point within a time window.
 
 use crate::utils::haversine::haversine_km;
-use crate::utils::helpers::{is_valid_point, user_range};
+use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
 use crate::utils::validate_indexed_coord_ends;
 
 /// Squared haversine distance in km².
@@ -14,10 +14,6 @@ pub fn square_displacement_km2(lat0: f64, lng0: f64, lat_t: f64, lng_t: f64) -> 
 /// within `delta_s` seconds of it. 0 if no user has a usable row.
 ///
 /// Each user's rows must be in time order. Null and non-finite rows are skipped.
-///
-/// # Panics
-///
-/// `valid_rows`, when given, must cover every coordinate row; its length is not checked.
 pub fn mean_square_displacement_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -28,6 +24,7 @@ pub fn mean_square_displacement_indexed_impl(
     valid_rows: Option<&[bool]>,
 ) -> Result<f64, String> {
     validate_indexed_coord_ends(latitudes, longitudes, indices, ends)?;
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
     if latitudes.len() != timestamps_s.len() {
         return Err(
             "timestamps_s must have the same length as latitudes and longitudes".to_string(),

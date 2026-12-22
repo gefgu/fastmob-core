@@ -3,7 +3,7 @@
 use rayon::prelude::*;
 
 use crate::utils::haversine::haversine_km;
-use crate::utils::helpers::user_range;
+use crate::utils::helpers::{user_range, validate_mask};
 use crate::utils::{validate_coord_ends, validate_coord_ranges, validate_indexed_coord_ends};
 
 /// Checks that there is one `(lat, lng)` home per user.
@@ -66,6 +66,7 @@ pub fn max_distance_from_point_from_ends_impl(
 ) -> Result<Vec<f64>, String> {
     validate_homes(home_lats, home_lngs, ends.len())?;
     validate_coord_ends(latitudes, longitudes, ends)?;
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
 
     let results: Vec<f64> = (0..ends.len())
         .into_par_iter()
@@ -80,10 +81,6 @@ pub fn max_distance_from_point_from_ends_impl(
 }
 
 /// [`max_distance_from_point_from_ends_impl`] through `indices`.
-///
-/// # Panics
-///
-/// `valid_rows`, when given, must cover every coordinate row; its length is not checked.
 pub fn max_distance_from_point_indexed_impl(
     home_lats: &[f64],
     home_lngs: &[f64],
@@ -97,6 +94,7 @@ pub fn max_distance_from_point_indexed_impl(
         return Err("home coordinates and ranges must have the same length".to_string());
     }
     validate_indexed_coord_ends(latitudes, longitudes, indices, ends)?;
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
 
     Ok((0..ends.len())
         .into_par_iter()
