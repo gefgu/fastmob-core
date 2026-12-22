@@ -4,9 +4,10 @@
 //!
 //! 1. Pick the primary home.
 //! 2. Split the rows, which must be in time order, into UTC days by start time.
-//! 3. Build each day's node sequence. It starts at the primary home. Repeats are dropped. If it
-//!    does not end at a home, it is closed with the next day's first visit (a home started
-//!    before 03:00) or with the primary home.
+//! 3. Build each day's node sequence. It starts at the primary home, or with
+//!    [`DailyMotifOptions::carry_over_previous_night`] where the previous night was spent.
+//!    Repeats are dropped. If it does not end at a home, it is closed with the next day's first
+//!    visit (a home started before 03:00) or with the primary home.
 //! 4. Turn consecutive nodes into edges and canonicalise the graph, so days with the same shape
 //!    get the same id.
 //!
@@ -31,6 +32,25 @@ struct DailyMotifResult {
     user_idx: usize,
     date_id: i32,
     motif_id: i64,
+}
+
+/// Choices of the daily-motif kernels, taken by their `*_with_options` forms. The default is
+/// what the other forms do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DailyMotifOptions {
+    /// Start a day where the previous night was spent, instead of at the primary home. That is
+    /// the place of the previous visit, if it lasted until 23:00 of the day before or later.
+    pub carry_over_previous_night: bool,
+}
+
+impl DailyMotifOptions {
+    /// Sets [`Self::carry_over_previous_night`].
+    #[must_use]
+    pub fn carry_over_previous_night(mut self, carry_over: bool) -> Self {
+        self.carry_over_previous_night = carry_over;
+        self
+    }
 }
 
 /// A node of the daily graph.
@@ -93,11 +113,6 @@ impl MotifColumns<'_> {
     #[inline]
     fn start_hour(&self, row: usize) -> u8 {
         hour_from_timestamp(self.start_timestamps_us[row])
-    }
-
-    #[inline]
-    fn end_hour(&self, row: usize) -> u8 {
-        hour_from_timestamp(self.end_timestamps_us[row])
     }
 
     #[inline]
@@ -257,19 +272,11 @@ fn compute_primary_home(
         .map(|(code, _)| code)
 }
 
-/// Was the previous visit a stay at the primary home that lasted into the night?
-///
-/// The answer does not affect results: when it is yes, the day starts at that node, which is the
-/// primary home it would start at anyway.
+/// Did the visit at `row` last into the night before the day `date_id`, that is until 23:00 of
+/// the day before or later?
 #[inline]
-fn previous_primary_home_bleeds_into_today(
-    user_idx: usize,
-    columns: &MotifColumns<'_>,
-    row: usize,
-    primary_home: NodeCode,
-) -> bool {
-    columns.node(user_idx, row) == primary_home
-        && (columns.end_hour(row) < 3 || columns.end_hour(row) == 23)
+fn lasts_into_the_night_before(columns: &MotifColumns<'_>, row: usize, date_id: i32) -> bool {
+    columns.end_timestamps_us[row] >= i64::from(date_id) * MICROS_PER_DAY - MICROS_PER_HOUR
 }
 
 /// Steps 3 and 4 of the module docs for the rows of one day.
@@ -306,9 +313,15 @@ fn compute_day(
         }
     }
 
+    // Node 0 stays fixed when relabelling: the primary home, or the day's first place if the day
+    // never goes there, which only carry-over allows.
     let mut nodes = [NodeCode::default(); 6];
     let mut n_nodes = 1usize;
-    nodes[0] = primary_home;
+    nodes[0] = if scratch.cleaned.contains(&primary_home) {
+        primary_home
+    } else {
+        scratch.cleaned[0]
+    };
     for &code in &scratch.cleaned {
         if !nodes[..n_nodes].contains(&code) {
             if n_nodes == 6 {
@@ -355,6 +368,7 @@ fn process_user(
     indices: Option<&[usize]>,
     start: usize,
     end: usize,
+    options: DailyMotifOptions,
     scratch: &mut Scratch,
 ) -> Vec<DailyMotifResult> {
     let Some(primary_home) = compute_primary_home(user_idx, columns, indices, start, end) else {
@@ -370,13 +384,10 @@ fn process_user(
             day_end += 1;
         }
 
-        let last_night_node = if day_start > start {
-            let row = ordered_row(indices, day_start - 1);
-            previous_primary_home_bleeds_into_today(user_idx, columns, row, primary_home)
-                .then(|| columns.node(user_idx, row))
-        } else {
-            None
-        };
+        let last_night_node = (options.carry_over_previous_night && day_start > start)
+            .then(|| ordered_row(indices, day_start - 1))
+            .filter(|&row| lasts_into_the_night_before(columns, row, date_id))
+            .map(|row| columns.node(user_idx, row));
         let next_day_first_node = if day_end < end {
             let row = ordered_row(indices, day_end);
             (columns.start_hour(row) < 3 && columns.is_home(user_idx, row))
@@ -421,6 +432,7 @@ fn compute_daily_motifs_impl(
     columns: MotifColumns<'_>,
     indices: Option<&[usize]>,
     ends: &[usize],
+    options: DailyMotifOptions,
 ) -> DailyMotifsResult {
     validate_columns(&columns)?;
     let n = columns.location_codes.len();
@@ -436,7 +448,7 @@ fn compute_daily_motifs_impl(
         .par_iter()
         .enumerate()
         .map_init(Scratch::default, |scratch, (user_idx, &(start, end))| {
-            process_user(user_idx, &columns, indices, start, end, scratch)
+            process_user(user_idx, &columns, indices, start, end, options, scratch)
         })
         .collect();
 
@@ -474,6 +486,32 @@ pub fn compute_daily_motifs_indexed(
     ends: &[usize],
     home_purpose_code: u16,
 ) -> DailyMotifsResult {
+    compute_daily_motifs_indexed_with_options(
+        location_codes,
+        purpose_codes,
+        start_timestamps_us,
+        end_timestamps_us,
+        durations,
+        indices,
+        ends,
+        home_purpose_code,
+        DailyMotifOptions::default(),
+    )
+}
+
+/// [`compute_daily_motifs_indexed`] with [`DailyMotifOptions`].
+#[allow(clippy::too_many_arguments)]
+pub fn compute_daily_motifs_indexed_with_options(
+    location_codes: &[u32],
+    purpose_codes: &[u16],
+    start_timestamps_us: &[i64],
+    end_timestamps_us: &[i64],
+    durations: Option<&[f64]>,
+    indices: &[usize],
+    ends: &[usize],
+    home_purpose_code: u16,
+    options: DailyMotifOptions,
+) -> DailyMotifsResult {
     compute_daily_motifs_impl(
         MotifColumns {
             location_codes,
@@ -485,6 +523,7 @@ pub fn compute_daily_motifs_indexed(
         },
         Some(indices),
         ends,
+        options,
     )
 }
 
@@ -499,6 +538,30 @@ pub fn compute_daily_motifs_presorted(
     ends: &[usize],
     home_purpose_code: u16,
 ) -> DailyMotifsResult {
+    compute_daily_motifs_presorted_with_options(
+        location_codes,
+        purpose_codes,
+        start_timestamps_us,
+        end_timestamps_us,
+        durations,
+        ends,
+        home_purpose_code,
+        DailyMotifOptions::default(),
+    )
+}
+
+/// [`compute_daily_motifs_presorted`] with [`DailyMotifOptions`].
+#[allow(clippy::too_many_arguments)]
+pub fn compute_daily_motifs_presorted_with_options(
+    location_codes: &[u32],
+    purpose_codes: &[u16],
+    start_timestamps_us: &[i64],
+    end_timestamps_us: &[i64],
+    durations: Option<&[f64]>,
+    ends: &[usize],
+    home_purpose_code: u16,
+    options: DailyMotifOptions,
+) -> DailyMotifsResult {
     compute_daily_motifs_impl(
         MotifColumns {
             location_codes,
@@ -510,6 +573,7 @@ pub fn compute_daily_motifs_presorted(
         },
         None,
         ends,
+        options,
     )
 }
 
@@ -527,6 +591,34 @@ pub fn compute_daily_motifs_indexed_joined(
     lookup: &FxHashMap<(u32, u32), u16>,
     unmatched_purpose_code: u16,
 ) -> DailyMotifsResult {
+    compute_daily_motifs_indexed_joined_with_options(
+        location_codes,
+        start_timestamps_us,
+        end_timestamps_us,
+        durations,
+        indices,
+        ends,
+        home_purpose_code,
+        lookup,
+        unmatched_purpose_code,
+        DailyMotifOptions::default(),
+    )
+}
+
+/// [`compute_daily_motifs_indexed_joined`] with [`DailyMotifOptions`].
+#[allow(clippy::too_many_arguments)]
+pub fn compute_daily_motifs_indexed_joined_with_options(
+    location_codes: &[u32],
+    start_timestamps_us: &[i64],
+    end_timestamps_us: &[i64],
+    durations: Option<&[f64]>,
+    indices: &[usize],
+    ends: &[usize],
+    home_purpose_code: u16,
+    lookup: &FxHashMap<(u32, u32), u16>,
+    unmatched_purpose_code: u16,
+    options: DailyMotifOptions,
+) -> DailyMotifsResult {
     compute_daily_motifs_impl(
         MotifColumns {
             location_codes,
@@ -541,6 +633,7 @@ pub fn compute_daily_motifs_indexed_joined(
         },
         Some(indices),
         ends,
+        options,
     )
 }
 
@@ -556,6 +649,32 @@ pub fn compute_daily_motifs_presorted_joined(
     lookup: &FxHashMap<(u32, u32), u16>,
     unmatched_purpose_code: u16,
 ) -> DailyMotifsResult {
+    compute_daily_motifs_presorted_joined_with_options(
+        location_codes,
+        start_timestamps_us,
+        end_timestamps_us,
+        durations,
+        ends,
+        home_purpose_code,
+        lookup,
+        unmatched_purpose_code,
+        DailyMotifOptions::default(),
+    )
+}
+
+/// [`compute_daily_motifs_presorted_joined`] with [`DailyMotifOptions`].
+#[allow(clippy::too_many_arguments)]
+pub fn compute_daily_motifs_presorted_joined_with_options(
+    location_codes: &[u32],
+    start_timestamps_us: &[i64],
+    end_timestamps_us: &[i64],
+    durations: Option<&[f64]>,
+    ends: &[usize],
+    home_purpose_code: u16,
+    lookup: &FxHashMap<(u32, u32), u16>,
+    unmatched_purpose_code: u16,
+    options: DailyMotifOptions,
+) -> DailyMotifsResult {
     compute_daily_motifs_impl(
         MotifColumns {
             location_codes,
@@ -570,6 +689,7 @@ pub fn compute_daily_motifs_presorted_joined(
         },
         None,
         ends,
+        options,
     )
 }
 
@@ -577,58 +697,11 @@ pub fn compute_daily_motifs_presorted_joined(
 mod tests {
     use super::*;
 
-    fn test_columns<'a>(
-        location_codes: &'a [u32],
-        purpose_codes: &'a [u16],
-        start: &'a [i64],
-        end: &'a [i64],
-    ) -> MotifColumns<'a> {
-        MotifColumns {
-            location_codes,
-            purpose_source: PurposeSource::Flat(purpose_codes),
-            start_timestamps_us: start,
-            end_timestamps_us: end,
-            durations: None,
-            home_purpose_code: 0,
-        }
-    }
-
     #[test]
     fn canonicalization_keeps_node_zero_anchored() {
         let left = canonical_adjacency_form_internal(3, &[(0, 1), (1, 2)]).unwrap();
         let right = canonical_adjacency_form_internal(3, &[(1, 0), (0, 2)]).unwrap();
         assert_ne!(left, right);
-    }
-
-    #[test]
-    fn previous_primary_home_bleeds_only_for_small_hours_or_23() {
-        let location_codes = [7];
-        let purpose_codes = [0];
-        let start = [0];
-        for hour in [0, 2, 23] {
-            let end = [i64::from(hour) * MICROS_PER_HOUR];
-            assert!(previous_primary_home_bleeds_into_today(
-                0,
-                &test_columns(&location_codes, &purpose_codes, &start, &end),
-                0,
-                NodeCode {
-                    location: 7,
-                    purpose: 0
-                }
-            ));
-        }
-        for hour in [3, 4] {
-            let end = [i64::from(hour) * MICROS_PER_HOUR];
-            assert!(!previous_primary_home_bleeds_into_today(
-                0,
-                &test_columns(&location_codes, &purpose_codes, &start, &end),
-                0,
-                NodeCode {
-                    location: 7,
-                    purpose: 0
-                }
-            ));
-        }
     }
 
     #[test]
@@ -692,5 +765,90 @@ mod tests {
         .unwrap();
 
         assert_eq!(flat_result, lookup_result);
+    }
+
+    const HOME: u16 = 0;
+    const WORK: u16 = 1;
+    const OTHER: u16 = 2;
+
+    /// `(location, purpose, start, end)`, times as `(day, hour)`.
+    type Stay = (u32, u16, (i64, i64), (i64, i64));
+
+    /// The motif of every day of one user.
+    fn motifs_of(stays: &[Stay], carry_over: bool) -> Vec<i64> {
+        let us = |(day, hour): (i64, i64)| day * MICROS_PER_DAY + hour * MICROS_PER_HOUR;
+        let locations: Vec<u32> = stays.iter().map(|s| s.0).collect();
+        let purposes: Vec<u16> = stays.iter().map(|s| s.1).collect();
+        let starts: Vec<i64> = stays.iter().map(|s| us(s.2)).collect();
+        let ends_us: Vec<i64> = stays.iter().map(|s| us(s.3)).collect();
+        let durations: Vec<f64> = starts
+            .iter()
+            .zip(&ends_us)
+            .map(|(&start, &end)| (end - start) as f64)
+            .collect();
+        compute_daily_motifs_presorted_with_options(
+            &locations,
+            &purposes,
+            &starts,
+            &ends_us,
+            Some(&durations),
+            &[stays.len()],
+            HOME,
+            DailyMotifOptions::default().carry_over_previous_night(carry_over),
+        )
+        .unwrap()
+        .2
+    }
+
+    fn motif(n_nodes: usize, edges: &[(u32, u32)]) -> i64 {
+        canonical_adjacency_form_internal(n_nodes, edges).unwrap()
+    }
+
+    /// Home, work, home, then a night at a friend's (location 3) until `friend_until`; the next
+    /// day is work, then home.
+    fn night_away(friend_until: (i64, i64), next_day: i64) -> [Stay; 6] {
+        [
+            (1, HOME, (0, 0), (0, 8)),
+            (2, WORK, (0, 9), (0, 17)),
+            (1, HOME, (0, 18), (0, 19)),
+            (3, OTHER, (0, 20), friend_until),
+            (2, WORK, (next_day, 9), (next_day, 17)),
+            (1, HOME, (next_day, 18), (next_day, 23)),
+        ]
+    }
+
+    #[test]
+    fn a_night_away_moves_the_start_of_the_day_only_with_carry_over() {
+        let home_work_home = motif(2, &[(0, 1), (1, 0)]);
+        // Nodes: 0 home, 1 friend, 2 work.
+        let friend_work_home = motif(3, &[(1, 2), (2, 0)]);
+        for friend_until in [(0, 23), (1, 0), (1, 2), (1, 7)] {
+            let stays = night_away(friend_until, 1);
+            assert_eq!(motifs_of(&stays, false)[1], home_work_home);
+            assert_eq!(
+                motifs_of(&stays, true)[1],
+                friend_work_home,
+                "until {friend_until:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn carry_over_needs_the_stay_to_reach_the_night_before_the_day() {
+        let home_work_home = motif(2, &[(0, 1), (1, 0)]);
+        // The stay ends in the evening, or the next day with visits is not the next day.
+        assert_eq!(motifs_of(&night_away((0, 22), 1), true)[1], home_work_home);
+        assert_eq!(motifs_of(&night_away((1, 7), 3), true)[1], home_work_home);
+    }
+
+    #[test]
+    fn a_day_without_the_primary_home_has_no_node_for_it() {
+        let stays = [
+            (1, HOME, (0, 0), (0, 12)),
+            (4, HOME, (0, 20), (1, 8)),
+            (4, HOME, (1, 9), (1, 20)),
+        ];
+        assert_eq!(motifs_of(&stays, false)[1], motif(2, &[(0, 1)]));
+        assert_eq!(motifs_of(&stays, true)[1], motif(1, &[]));
     }
 }
