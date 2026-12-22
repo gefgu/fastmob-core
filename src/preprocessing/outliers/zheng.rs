@@ -1,35 +1,12 @@
-//! Zheng et al. physically-consistent-trajectory outlier detector, ported
-//! from MoveTK's `ZhengOutlierDetector.h`
-//! (`movetk::outlierdetection::zheng_outlier_detector_tag`; same SIGSPATIAL
-//! 2019 "Maximum Physically Consistent Trajectories" paper as
-//! `greedy.rs::smart_greedy_keep_mask`).
+//! Zheng et al.'s outlier detector, ported from MoveTK.
 //!
-//! Documented discrepancy versus the literal upstream source: the C++ loop
-//! in `ZhengOutlierDetector.h` declares `auto prev = first, it =
-//! std::next(first)` once and only increments `it` in the loop's increment
-//! clause (`it++`) — `prev` is never reassigned anywhere in the loop body,
-//! so every predicate call in that implementation compares the *first*
-//! element of the whole input range against the current element, not the
-//! immediately preceding one. That contradicts the class's own doc comment
-//! ("for elements at index i and i-1, the predicate holds"), which strongly
-//! suggests the fixed-`prev` behavior is an upstream bug rather than
-//! intentional. This port follows the documented adjacent-pair intent
-//! instead; if a real MoveTK-driver parity test disagrees with this kernel,
-//! this documented deviation is the expected, disclosed cause.
+//! MoveTK's loop compares every point with the first point of the input, apparently by mistake
+//! since its documentation says adjacent points. This compares adjacent points.
 
 use super::greedy::is_consistent_pair;
 
-/// Zheng keep-mask for one user's point sequence: a single forward pass
-/// groups points into maximal runs where every adjacent pair satisfies
-/// `is_consistent_pair` (speed implied by consecutive points does not
-/// exceed `max_speed_kmh`); runs strictly longer than `min_seg_size` points
-/// are kept in full, shorter runs are dropped entirely.
-///
-/// Sequences of 0 or 1 points are always kept unchanged: there is no
-/// meaningful notion of run length to compare against `min_seg_size` for a
-/// single point, and dropping a lone point here would contradict every
-/// other shipped algorithm's convention of leaving trivial trajectories
-/// untouched.
+/// Splits the points into runs whose adjacent pairs are all consistent, and keeps the runs longer
+/// than `min_seg_size`. A single point is always kept.
 pub fn zheng_keep_mask(
     lats: &[f64],
     lngs: &[f64],

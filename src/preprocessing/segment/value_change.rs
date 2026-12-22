@@ -1,16 +1,6 @@
-//! ValueChange segmentation, ported from MovingPandas'
-//! `ValueChangeSplitter` (`trajectory_splitter.py`).
-//!
-//! Also backs the `Temporal` method (MovingPandas' `TemporalSplitter`): the
-//! Python wrapper truncates the datetime column into an integer bucket id
-//! per row (see `fastmob/preprocessing/_segment.py::_prepare_temporal`) and
-//! delegates to this same generic bucket-id-change kernel instead of a
-//! dedicated Rust kernel, avoiding a redundant duplicate implementation.
+//! Value-change segmentation, as MovingPandas' `ValueChangeSplitter`.
 
-/// ValueChange segment ids for one user's chronologically-sorted slice.
-///
-/// Point `0` always starts segment `0`. For `i >= 1`, a new segment starts
-/// at `i` whenever `bucket_ids[i] != bucket_ids[i-1]`.
+/// Segment ids of one user's time-ordered rows: a new one starts whenever the value changes.
 pub fn value_change_segment_ids(bucket_ids: &[i64]) -> Vec<u32> {
     let n = bucket_ids.len();
     let mut out = vec![0u32; n];

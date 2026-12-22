@@ -1,17 +1,11 @@
-//! Greedy and SmartGreedy outlier detectors, ported from MoveTK's
-//! `GreedyOutlierDetector.h` / `SmartGreedyOutlierDetector.h`
-//! (`movetk::outlierdetection::greedy_outlier_detector_tag` /
-//! `smart_greedy_outlier_detector_tag`; B. Custers, M. van de Kerkhof,
-//! W. Meulemans, B. Speckmann & F. Staals (2019), "Maximum Physically
-//! Consistent Trajectories", SIGSPATIAL 2019).
+//! Greedy and SmartGreedy outlier detectors (Custers et al., "Maximum Physically Consistent
+//! Trajectories", SIGSPATIAL 2019), ported from MoveTK.
 
+use crate::constants::SECONDS_PER_HOUR;
 use crate::utils::haversine::haversine_km;
 
-/// Speed-bounded physical-consistency predicate shared by Greedy,
-/// SmartGreedy, and Zheng: two points are "consistent" when the constant
-/// speed implied by their haversine distance and time delta does not exceed
-/// `max_speed_kmh`. Non-positive time deltas (duplicate/out-of-order
-/// timestamps) are always inconsistent.
+/// Can point `j` follow point `i`? Only if time moves forward and the speed needed is at most
+/// `max_speed_kmh`.
 pub(crate) fn is_consistent_pair(
     lats: &[f64],
     lngs: &[f64],
@@ -25,18 +19,11 @@ pub(crate) fn is_consistent_pair(
         return false;
     }
     let dist = haversine_km(lats[i], lngs[i], lats[j], lngs[j]);
-    dist / dt * 3600.0 <= max_speed_kmh
+    dist / dt * SECONDS_PER_HOUR <= max_speed_kmh
 }
 
-/// Greedy outlier detector keep-mask for one user's point sequence.
-///
-/// The first point is always kept. Every subsequent point `i` is kept iff
-/// `is_consistent_pair` holds between the immediately preceding
-/// *original* point `i - 1` and `i` — matching `GreedyOutlierDetector.h`'s
-/// documented behavior ("The first element of the range is always added.
-/// An arbitrary element is added if the previous element and the element
-/// satisfy the predicate"), i.e. a fixed per-original-adjacent-pair test
-/// rather than a running "last accepted point" anchor.
+/// Keeps the first point and every point consistent with the point just before it (whether that
+/// one was kept or not).
 pub fn greedy_keep_mask(
     lats: &[f64],
     lngs: &[f64],
@@ -55,48 +42,16 @@ pub fn greedy_keep_mask(
     keep
 }
 
-/// SmartGreedy outlier detector keep-mask for one user's point sequence,
-/// ported from `SmartGreedyOutlierDetector.h`'s multi-hypothesis search.
+/// Keeps the longest chain of consistent points that a greedy search finds.
 ///
-/// Maintains a set of active chains, each represented *only* by its current
-/// tail point-index and length (not the original's full `Vec<usize>`
-/// history per chain). For every point `i`, every active tail consistent
-/// with `i` is a candidate predecessor; among those, the one giving the
-/// longest resulting chain is recorded in `pred[i]`. Critically, *every*
-/// chain `i` extends is then collapsed into a single new chain at tail `i`
-/// (the longest of them) rather than left coexisting as separate chains
-/// that now redundantly share the same tail: any future point's
-/// consistency with a tail depends only on that tail's own coordinates, so
-/// once two chains share a tail, the shorter one can never do anything the
-/// longer one can't, and keeping both only multiplies future redundant
-/// work. This is also the actual root cause fixed here: the original
-/// implementation *did not* collapse same-tail duplicates, so a point
-/// extending `k` existing chains created `k` separate chains all ending at
-/// the same point, and this could compound across many points -- observed
-/// in practice as 70+GB of RSS and a 900s timeout on a 4M-row dense GPS
-/// trace, not merely a large-but-linear memory bill.
+/// Each chain is known only by its last point and length. For every point:
 ///
-/// This preserves the original's traversal semantics exactly (still scans
-/// only *active tails* per point, matching its typical-case speed when
-/// data isn't pathologically fragmented -- unlike a naive "scan every
-/// prior point" reformulation, which was tried and measured 200x slower
-/// than the original at 100k points specifically because it abandons that
-/// tails-only pruning) while producing an identical maximal chain length,
-/// since collapsing dominated same-tail duplicates never discards a chain
-/// that could have led to a strictly better final answer. Memory is now
-/// `O(active tails)` flat entries (`<= n`, and typically far smaller)
-/// instead of unbounded nested `Vec`s. Worst-case time remains `O(n^2)` if
-/// the active-tail count itself grows close to `n` (heavy fragmentation) --
-/// inherent to this predicate without a spatial index -- but every
-/// operation is now `O(1)` per tail instead of `O(history length)`.
+/// 1. Find the chains it can extend and remember the longest one's end as its predecessor.
+/// 2. Replace all of them by one chain ending at this point. Chains sharing an end can be
+///    extended by the same points, so only the longest matters. Keeping them all made memory
+///    grow without bound on dense traces.
 ///
-/// Ties (multiple tails yielding the same candidate length) are broken by
-/// keeping the *first* found while scanning tails in their existing order;
-/// exact tie-break equivalence with the original for every possible input
-/// is not guaranteed (ties are inherently implementation-defined for this
-/// heuristic -- the upstream algorithm itself returns *every*
-/// maximal-length chain and leaves the caller to pick one), but the
-/// maximal chain length, and therefore the number of points kept, matches.
+/// Finally follow the predecessors back from the longest chain. O(n²) in the worst case.
 pub fn smart_greedy_keep_mask(
     lats: &[f64],
     lngs: &[f64],

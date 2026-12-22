@@ -1,38 +1,13 @@
-//! AngleChange segmentation, ported from MovingPandas'
-//! `AngleChangeSplitter` (`trajectory_splitter.py`).
-//!
-//! MovingPandas tracks a running "comparison direction" (`comp_dir`,
-//! initialized to the first point's own `direction` column value) and bumps
-//! the segment group whenever a point's incoming heading deviates from
-//! `comp_dir` by at least `min_angle` degrees *and* the point's incoming
-//! speed is at least `min_speed`; `comp_dir` is then reset to that point's
-//! heading. This module reproduces that exact state machine, row-for-row.
-//!
-//! `direction[0]` itself has no incoming heading to compute (there is no
-//! point before the first one), but MovingPandas' `add_direction()` does not
-//! leave it at that undefined value: it explicitly overwrites row 0's
-//! direction with row 1's own computed direction (`Trajectory.add_direction`
-//! — "set the direction in the first row to the direction of the second
-//! row"), i.e. `direction[0] == direction[1] == bearing_deg(0, 1)`. This
-//! module mirrors that exactly, rather than the more "obvious" but wrong
-//! `0.0` initial value, so the very first transition's `comp_dir` comparison
-//! matches the real library bearing-for-bearing (verified against a real
-//! MovingPandas run — an earlier `0.0`-initialized version of this kernel
-//! disagreed with the cached MovingPandas reference precisely at each user's
-//! first transition).
+//! Angle-change segmentation, as MovingPandas' `AngleChangeSplitter`: a new segment starts when
+//! a moving point's heading differs enough from the heading that started the current segment.
 
 use super::Timestamp;
-use crate::utils::haversine::{angular_difference, bearing_deg, haversine_km};
+use crate::utils::haversine::{angular_difference, bearing_deg, haversine_km, speed_kmh};
 
-/// AngleChange segment ids for one user's chronologically-sorted slice.
+/// Segment ids of one user's time-ordered points.
 ///
-/// Point `0` always starts segment `0` (there is no incoming heading to
-/// evaluate). For `i >= 1`, the incoming heading `bearing_deg(i-1, i)` and
-/// incoming speed (`haversine_km(i-1, i) / dt * 3600`, `0.0` for non-positive
-/// `dt`) are compared against the running `comp_dir` reference bearing,
-/// which starts at `bearing_deg(0, 1)` (see this module's docs); deviations
-/// of at least `min_angle_deg` while at least `min_speed_kmh` bump the
-/// segment id and become the new reference bearing.
+/// The first reference heading is that of the first move, as MovingPandas assigns it to the first
+/// point. Points slower than `min_speed_kmh` are not examined.
 pub fn angle_change_segment_ids<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
@@ -56,9 +31,8 @@ pub fn angle_change_segment_ids<T: Timestamp>(
     for i in 1..n {
         let dt = times[i].seconds_since(times[i - 1]);
         let dist_km = haversine_km(lats[i - 1], lngs[i - 1], lats[i], lngs[i]);
-        let speed_kmh = if dt > 0.0 { dist_km / dt * 3600.0 } else { 0.0 };
 
-        if speed_kmh >= min_speed_kmh {
+        if speed_kmh(dist_km, dt) >= min_speed_kmh {
             let direction = bearing_deg(lats[i - 1], lngs[i - 1], lats[i], lngs[i]);
             if angular_difference(comp_dir, direction) >= min_angle_deg {
                 comp_dir = direction;

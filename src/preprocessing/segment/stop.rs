@@ -1,29 +1,12 @@
-//! Stop segmentation, adapted from MovingPandas' `StopSplitter`
-//! (`trajectory_splitter.py`).
-//!
-//! Reuses [`detect_stops_for_user`] directly rather than reimplementing
-//! stop detection. MovingPandas'
-//! `StopSplitter` builds "between stops" trajectories and drops every row
-//! strictly inside a detected stop's `[entry_time, leaving_time]` window
-//! (see `StopSplitter.get_time_ranges_between_stops`). fastmob's
-//! segmentation has a hard row-preservation contract, so instead of
-//! dropping those rows, this module gives them their own segment id that
-//! brackets the moving segment before the stop and the moving segment
-//! after it — i.e. every row is kept, and a detected stop is represented as
-//! a segment of its own rather than a gap.
+//! Stop segmentation, after MovingPandas' `StopSplitter`: each detected stop is a segment of its
+//! own, between the movement before and after it. MovingPandas drops the rows of a stop instead,
+//! but segmentation here keeps every row.
 
 use super::Timestamp;
 use crate::preprocessing::stay_locations::detect_stops_for_user;
 
-/// Stop segment ids for one user's chronologically-sorted slice.
-///
-/// Runs [`detect_stops_for_user`] once to get the user's `Stop` entry/leaving
-/// time windows, then walks the slice in time order: point `0` starts
-/// segment `0`; every time a point's membership in "inside some detected
-/// stop's `[entry_time_s, leaving_time_s]` window" flips relative to the
-/// previous point, a new segment id starts. This yields alternating
-/// moving/stop segments with the detected stop's own rows isolated in their
-/// own segment, exactly bracketed by the moving segments on either side.
+/// Segment ids of one user's time-ordered points: a new one starts whenever a point enters or
+/// leaves the time window of a stop found by [`detect_stops_for_user`].
 #[allow(clippy::too_many_arguments)]
 pub fn stop_segment_ids<T: Timestamp>(
     lats: &[f64],
@@ -40,15 +23,11 @@ pub fn stop_segment_ids<T: Timestamp>(
         return out;
     }
 
-    // The stop detector works on absolute times in seconds and already copies its input (it dedups it), so the
-    // conversion from the caller's representation happens here, per user, with the same `ms / 1000.0` the
-    // adapters used to apply up front.
+    // The stop detector takes seconds.
     let times: Vec<f64> = times.iter().map(|t| t.to_seconds()).collect();
     let times = times.as_slice();
 
-    // include_last=true: segmentation needs the trailing open stay closed
-    // like every other detected stop, unlike generate_staypoints() where it's
-    // now a user-facing choice (see stay_locations.rs).
+    // `include_last`: a stop still open at the end of the data counts too.
     let stops = detect_stops_for_user(
         lats,
         lngs,

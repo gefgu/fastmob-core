@@ -1,31 +1,13 @@
-//! Speed segmentation, adapted from MovingPandas' `SpeedSplitter`
-//! (`trajectory_splitter.py`).
+//! Speed segmentation, after MovingPandas' `SpeedSplitter`.
 //!
-//! MovingPandas' `SpeedSplitter` filters out every point whose incoming
-//! speed falls outside `[speed, max_speed]` ("non-moving" points), then runs
-//! `ObservationGapSplitter` on the *remaining* points, which drops rows
-//! entirely. fastmob's segmentation has a hard row-preservation contract,
-//! so this module keeps every row: a maximal run of consecutive "non-moving" points
-//! spanning at least `duration_s` becomes its own bracketing segment between
-//! the moving segment before it and the moving segment after it; a
-//! below-threshold non-moving run is folded into the surrounding segment
-//! (i.e. it does not split anything), the row-preserving analogue of
-//! `ObservationGapSplitter` never seeing a gap there.
+//! Points arriving at a speed outside the "moving" band are non-moving. A run of them lasting at
+//! least `duration_s` becomes a segment of its own; a shorter run splits nothing. MovingPandas
+//! drops non-moving points instead, but segmentation here keeps every row.
 
 use super::Timestamp;
-use crate::utils::haversine::haversine_km;
+use crate::utils::haversine::{haversine_km, speed_kmh};
 
-/// Speed segment ids for one user's chronologically-sorted slice.
-///
-/// Point `0` always starts segment `0` (there is no incoming speed to
-/// evaluate). For `i >= 1`, the incoming speed
-/// (`haversine_km(i-1, i) / dt * 3600`, `0.0` for non-positive `dt`)
-/// classifies point `i` as "moving" when it falls in
-/// `[speed_min_kmh, speed_max_kmh]`. Maximal runs of consecutive
-/// non-moving points spanning (`times[run_end] - times[run_start]`) at
-/// least `duration_s` are bracketed by a new segment id on entry and a
-/// further new segment id on exit; shorter non-moving runs are folded into
-/// the surrounding segment with no split.
+/// Segment ids of one user's time-ordered points.
 pub fn speed_segment_ids<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
@@ -43,8 +25,8 @@ pub fn speed_segment_ids<T: Timestamp>(
     let is_moving = |i: usize| -> bool {
         let dt = times[i].seconds_since(times[i - 1]);
         let dist_km = haversine_km(lats[i - 1], lngs[i - 1], lats[i], lngs[i]);
-        let speed_kmh = if dt > 0.0 { dist_km / dt * 3600.0 } else { 0.0 };
-        speed_kmh >= speed_min_kmh && speed_kmh <= speed_max_kmh
+        let speed = speed_kmh(dist_km, dt);
+        speed >= speed_min_kmh && speed <= speed_max_kmh
     };
 
     let mut group = 0u32;
@@ -63,16 +45,14 @@ pub fn speed_segment_ids<T: Timestamp>(
         }
         let run_duration_s = times[run_end].seconds_since(times[run_start]);
 
-        if run_duration_s >= duration_s {
+        // A long enough run gets an id of its own, between those of its neighbours.
+        let own_segment = run_duration_s >= duration_s;
+        if own_segment {
             group += 1;
-            for out_i in out.iter_mut().take(run_end + 1).skip(run_start) {
-                *out_i = group;
-            }
+        }
+        out[run_start..=run_end].fill(group);
+        if own_segment {
             group += 1;
-        } else {
-            for out_i in out.iter_mut().take(run_end + 1).skip(run_start) {
-                *out_i = group;
-            }
         }
 
         i = run_end + 1;

@@ -1,16 +1,9 @@
-//! ObservationGap segmentation, ported from MovingPandas'
-//! `ObservationGapSplitter` (`trajectory_splitter.py`).
-//!
-//! MovingPandas marks a new group whenever the time delta since the
-//! previous point strictly exceeds `gap`; this module reproduces the same
-//! cumulative-sum-of-boolean-gaps grouping, row-for-row.
+//! Observation-gap segmentation, as MovingPandas' `ObservationGapSplitter`.
 
 use super::Timestamp;
 
-/// ObservationGap segment ids for one user's chronologically-sorted slice.
-///
-/// Point `0` always starts segment `0`. For `i >= 1`, a new segment starts
-/// at `i` whenever `times[i] - times[i-1] > gap_s`.
+/// Segment ids of one user's time-ordered points: a new one starts after a gap longer than
+/// `gap_s` seconds.
 pub fn observation_gap_segment_ids<T: Timestamp>(times: &[T], gap_s: f64) -> Vec<u32> {
     let n = times.len();
     let mut out = vec![0u32; n];
