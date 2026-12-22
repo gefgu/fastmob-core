@@ -1,8 +1,11 @@
 //! Chan-Chin simplification (Chan & Chin, 1996): few segments within a distance tolerance.
 //!
-//! 1. Walk forward, always jumping as far as the wedge test ([`super::corridor`]) allows.
+//! 1. Walk forward, always jumping to the farthest feasible point ([`super::corridor`]).
 //! 2. Do the same backwards from the end.
 //! 3. Take the path with the fewest segments through the edges of both walks.
+//!
+//! Every dropped point is within the tolerance of the segment that replaces it, in the local
+//! planar projection.
 
 use std::collections::VecDeque;
 
@@ -52,11 +55,11 @@ pub fn chan_chin_indices(lats: &[f64], lngs: &[f64], epsilon_km: f64) -> Vec<usi
     let forward = forward_wedge_path(&coords, epsilon_km);
     let backward = backward_wedge_path(&coords, epsilon_km);
 
+    // Edges only lead onwards: the output joins the kept points in order, so every segment of it
+    // has to be one of these feasible edges.
     let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); n];
     for window in forward.windows(2).chain(backward.windows(2)) {
-        let (a, b) = (window[0], window[1]);
-        adjacency[a].push(b);
-        adjacency[b].push(a);
+        adjacency[window[0]].push(window[1]);
     }
 
     // Breadth-first search for the fewest segments.

@@ -163,3 +163,95 @@ pub fn simplify_trajectory_indexed_impl(
         },
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use rand::{Rng, SeedableRng};
+    use rand_xoshiro::Xoshiro256PlusPlus;
+
+    use super::*;
+    use crate::utils::haversine::{
+        local_planar_km_params, point_to_segment_distance_km, project_local_planar_km,
+        unproject_local_planar_km,
+    };
+
+    /// A random trajectory given in km around a point near Paris.
+    fn random_trajectory(rng: &mut Xoshiro256PlusPlus) -> (Vec<f64>, Vec<f64>) {
+        let n = rng.gen_range(3..150);
+        let shape = rng.gen_range(0..4);
+        let origin = project_local_planar_km(&[48.85], &[2.35])[0];
+        let mut at = (0.0, 0.0);
+        let points: Vec<(f64, f64)> = (0..n)
+            .map(|i| {
+                let mut jitter =
+                    |scale: f64| (rng.gen_range(-scale..scale), rng.gen_range(-scale..scale));
+                let (x, y) = match shape {
+                    // Random walk.
+                    0 => {
+                        let step = jitter(1.0);
+                        at = (at.0 + step.0, at.1 + step.1);
+                        at
+                    }
+                    // Back and forth along a line.
+                    1 => {
+                        let noise = jitter(0.05);
+                        (rng.gen_range(-2.0..2.0) + noise.0, noise.1)
+                    }
+                    // Two places visited in turn, with exact repeats.
+                    2 => [(0.0, 0.0), (1.0, 0.0), (1.02, 0.01), (0.7, 0.0)][rng.gen_range(0..4)],
+                    // A gentle arc.
+                    _ => {
+                        let angle = i as f64 * 0.03;
+                        let noise = jitter(0.02);
+                        (5.0 * angle.cos() + noise.0, 5.0 * angle.sin() + noise.1)
+                    }
+                };
+                (origin.0 + x, origin.1 + y)
+            })
+            .collect();
+        let (mean_lat_rad, cos_mean_lat) = local_planar_km_params(&[48.85]);
+        unproject_local_planar_km(&points, mean_lat_rad, cos_mean_lat)
+    }
+
+    /// The largest distance from a dropped point to the output segment that replaces it.
+    fn max_error_km(lats: &[f64], lngs: &[f64], keep: &[bool]) -> f64 {
+        let coords = project_local_planar_km(lats, lngs);
+        let kept: Vec<usize> = (0..keep.len()).filter(|&i| keep[i]).collect();
+        kept.windows(2)
+            .flat_map(|ends| {
+                let (a, b) = (coords[ends[0]], coords[ends[1]]);
+                coords[ends[0] + 1..ends[1]]
+                    .iter()
+                    .map(move |&p| point_to_segment_distance_km(p, a, b))
+            })
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn dropped_points_stay_within_the_tolerance_of_the_output_segment() {
+        for method in [
+            SimplifyMethod::ChanChin,
+            SimplifyMethod::ImaiIri,
+            SimplifyMethod::DouglasPeucker,
+        ] {
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(1);
+            let mut dropped = 0;
+            for trial in 0..3000 {
+                let (lats, lngs) = random_trajectory(&mut rng);
+                let epsilon_km = [0.01, 0.1, 0.5, 1.5][trial % 4];
+                let times: Vec<f64> = (0..lats.len()).map(|i| i as f64).collect();
+                let config = SimplifyConfig::new(method, epsilon_km, 0.0, 0.0);
+                let keep =
+                    simplify_trajectory_impl(&lats, &lngs, &times, &[(0, lats.len())], &config);
+                assert!(keep[0] && keep[keep.len() - 1], "{method:?} trial {trial}");
+                let error = max_error_km(&lats, &lngs, &keep);
+                assert!(
+                    error <= epsilon_km + 1e-9,
+                    "{method:?} trial {trial}: a point is {error} km away, tolerance {epsilon_km}"
+                );
+                dropped += keep.iter().filter(|&&k| !k).count();
+            }
+            assert!(dropped > 3000, "{method:?} dropped only {dropped} points");
+        }
+    }
+}
