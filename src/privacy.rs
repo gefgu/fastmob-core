@@ -1,10 +1,22 @@
+//! Re-identification risk of users in a mobility dataset (Pellungrini et al.'s attack models,
+//! as in scikit-mobility).
+//!
+//! An attacker knows `knowledge_length` items about a target user. For every such combination we
+//! count how many users are consistent with it; the risk of the target is `1 / count`, maximised
+//! over the combinations. Locations are compared as H3 cells, not raw coordinates.
+
+use std::hash::Hash;
+
 use h3o::{CellIndex, LatLng};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::preprocessing::h3::INVALID_CELL;
+use crate::utils::helpers::{is_valid_point, user_range};
 
+/// `row_indices` value for items that stand for a location rather than one input row.
 const NO_ROW: usize = usize::MAX;
 
+/// One visit of a user.
 #[derive(Clone, Copy, Debug)]
 struct Obs {
     location: u64,
@@ -12,18 +24,21 @@ struct Obs {
     row_idx: usize,
 }
 
+/// One location of a user with a number attached (visit count or share).
 #[derive(Clone, Copy, Debug)]
 struct MetricObs {
     location: u64,
     value: f64,
 }
 
+/// What the attacker can know about a user: single visits or per-location numbers.
 #[derive(Clone, Debug)]
 enum UserValues {
     Observations(Vec<Obs>),
     Metrics(Vec<MetricObs>),
 }
 
+/// A user indexed for fast matching against attacker knowledge.
 enum PreparedCandidate<'a> {
     Observations {
         values: &'a [Obs],
@@ -36,6 +51,7 @@ enum PreparedCandidate<'a> {
     },
 }
 
+/// One combination of attacker knowledge, indexed for matching.
 enum PreparedInstance<'a> {
     Observations {
         values: &'a [Obs],
@@ -48,6 +64,7 @@ enum PreparedInstance<'a> {
     },
 }
 
+/// One item of one attack instance, reported when `force_instances` is set.
 #[derive(Clone, Debug)]
 struct ForceRow {
     location: u64,
@@ -58,6 +75,10 @@ struct ForceRow {
     prob: f64,
 }
 
+/// Output of [`privacy_assess_risk_impl`].
+///
+/// Without `force_instances` only `user_indices` and `risks` are filled. With it, only the other
+/// fields are: one row per item of every attack instance.
 pub struct PrivacyRiskResult {
     pub user_indices: Vec<usize>,
     pub risks: Vec<f64>,
@@ -70,15 +91,24 @@ pub struct PrivacyRiskResult {
     pub probs: Vec<f64>,
 }
 
+/// What the attacker knows about the target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttackKind {
+    /// Some visited locations.
     Location,
+    /// Some visited locations, in order.
     Sequence,
+    /// Some visits with their time.
     Time,
+    /// Some distinct locations.
     UniqueLocation,
+    /// Some locations with their visit counts.
     Frequency,
+    /// Some locations with the share of visits each received.
     Probability,
+    /// Some locations with their visit counts relative to the most visited of them.
     Proportion,
+    /// The two most visited locations.
     HomeWork,
 }
 
@@ -100,20 +130,7 @@ impl TryFrom<&str> for AttackKind {
     }
 }
 
-fn loc_time_key(obs: Obs) -> (u64, u32) {
-    (obs.location, obs.time_key)
-}
-
-fn starts_from_ends(ends: &[usize]) -> Vec<usize> {
-    let mut starts = Vec::with_capacity(ends.len());
-    let mut start = 0usize;
-    for &end in ends {
-        starts.push(start);
-        start = end;
-    }
-    starts
-}
-
+/// Checks column lengths, `ends` and `indices`.
 fn validate_inputs(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -161,17 +178,7 @@ fn validate_inputs(
     Ok(())
 }
 
-fn row_is_valid(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    valid_rows: Option<&[bool]>,
-    idx: usize,
-) -> bool {
-    valid_rows.is_none_or(|rows| rows[idx])
-        && latitudes[idx].is_finite()
-        && longitudes[idx].is_finite()
-}
-
+/// The visits of every user, skipping invalid rows and invalid cells.
 fn build_observation_users(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -181,15 +188,12 @@ fn build_observation_users(
     valid_rows: Option<&[bool]>,
     location_ids: &[u64],
 ) -> Vec<Vec<Obs>> {
-    let starts = starts_from_ends(ends);
-    starts
-        .into_iter()
-        .zip(ends.iter().copied())
-        .map(|(start, end)| {
-            (start..end)
+    (0..ends.len())
+        .map(|user| {
+            user_range(ends, user)
                 .filter_map(|pos| {
                     let idx = indices.map_or(pos, |values| values[pos]);
-                    (row_is_valid(latitudes, longitudes, valid_rows, idx)
+                    (is_valid_point(latitudes, longitudes, valid_rows, idx)
                         && location_ids[idx] != INVALID_CELL)
                         .then_some(Obs {
                             location: location_ids[idx],
@@ -209,6 +213,7 @@ fn cell_center(cell: u64) -> (f64, f64) {
     (center.lat(), center.lng())
 }
 
+/// `(cell, visit count)` sorted by count ascending, then by cell centre.
 fn sorted_location_counts(obs: &[Obs]) -> Vec<(u64, u64)> {
     let mut counts: FxHashMap<u64, u64> = FxHashMap::default();
     for item in obs {
@@ -232,6 +237,7 @@ fn sorted_location_counts(obs: &[Obs]) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// The first two entries of [`sorted_location_counts`].
 fn top_two_metric_values(obs: &[Obs]) -> Vec<MetricObs> {
     sorted_location_counts(obs)
         .into_iter()
@@ -243,6 +249,7 @@ fn top_two_metric_values(obs: &[Obs]) -> Vec<MetricObs> {
         .collect()
 }
 
+/// Visit count (or share, for `Probability`) of every location of a user.
 fn metric_values_for_user(obs: &[Obs], kind: AttackKind) -> Vec<MetricObs> {
     let counts = sorted_location_counts(obs);
     let total: u64 = counts.iter().map(|(_, count)| *count).sum();
@@ -263,6 +270,7 @@ fn metric_values_for_user(obs: &[Obs], kind: AttackKind) -> Vec<MetricObs> {
         .collect()
 }
 
+/// Turns visits into the kind of values the attack works on.
 fn build_values(users: &[Vec<Obs>], kind: AttackKind) -> Vec<UserValues> {
     users
         .iter()
@@ -277,6 +285,7 @@ fn build_values(users: &[Vec<Obs>], kind: AttackKind) -> Vec<UserValues> {
         .collect()
 }
 
+/// All `k`-subsets of `0..n` in lexicographic order. The number of subsets grows exponentially.
 fn combination_positions(n: usize, k: usize) -> Vec<Vec<usize>> {
     if k == 0 || n == 0 || k > n {
         return Vec::new();
@@ -314,7 +323,7 @@ fn loc_multiset(obs: &[Obs]) -> FxHashMap<u64, usize> {
 fn loc_time_multiset(obs: &[Obs]) -> FxHashMap<(u64, u32), usize> {
     let mut counts = FxHashMap::default();
     for item in obs {
-        *counts.entry(loc_time_key(*item)).or_insert(0) += 1;
+        *counts.entry((item.location, item.time_key)).or_insert(0) += 1;
     }
     counts
 }
@@ -358,21 +367,17 @@ fn prepare_instance(values: &UserValues) -> PreparedInstance<'_> {
     }
 }
 
-fn matches_location(required: &FxHashMap<u64, usize>, available: &FxHashMap<u64, usize>) -> bool {
-    required
-        .iter()
-        .all(|(key, count)| available.get(key).copied().unwrap_or(0) >= *count)
-}
-
-fn matches_time(
-    required: &FxHashMap<(u64, u32), usize>,
-    available: &FxHashMap<(u64, u32), usize>,
+/// `true` if every key of `required` occurs at least as often in `available`.
+fn contains_all<K: Eq + Hash>(
+    required: &FxHashMap<K, usize>,
+    available: &FxHashMap<K, usize>,
 ) -> bool {
     required
         .iter()
         .all(|(key, count)| available.get(key).copied().unwrap_or(0) >= *count)
 }
 
+/// `true` if the locations of `instance` appear in `candidate` in the same order.
 fn matches_sequence(instance: &[Obs], candidate: &[Obs]) -> bool {
     if instance.is_empty() {
         return true;
@@ -390,10 +395,7 @@ fn matches_sequence(instance: &[Obs], candidate: &[Obs]) -> bool {
     false
 }
 
-fn matches_unique_or_home(required: &FxHashSet<u64>, available: &FxHashSet<u64>) -> bool {
-    required.iter().all(|key| available.contains(key))
-}
-
+/// `true` if the candidate has every location, with a value within `±tolerance` of its own.
 fn matches_metric_tolerance(
     instance: &[MetricObs],
     candidate: &FxHashMap<u64, f64>,
@@ -409,6 +411,8 @@ fn matches_metric_tolerance(
     })
 }
 
+/// Like [`matches_metric_tolerance`], on values divided by their maximum over the instance's
+/// locations.
 fn matches_proportion(
     instance: &[MetricObs],
     candidate: &FxHashMap<u64, f64>,
@@ -436,6 +440,7 @@ fn matches_proportion(
     })
 }
 
+/// Could `candidate` be the user the attacker knows `instance` about?
 fn candidate_matches(
     kind: AttackKind,
     instance: &PreparedInstance<'_>,
@@ -450,7 +455,7 @@ fn candidate_matches(
                 ..
             },
             PreparedCandidate::Observations { locations, .. },
-        ) => matches_location(required, locations),
+        ) => contains_all(required, locations),
         (
             AttackKind::Sequence,
             PreparedInstance::Observations {
@@ -465,7 +470,7 @@ fn candidate_matches(
                 ..
             },
             PreparedCandidate::Observations { location_times, .. },
-        ) => matches_time(required, location_times),
+        ) => contains_all(required, location_times),
         (
             AttackKind::UniqueLocation | AttackKind::HomeWork,
             PreparedInstance::Metrics {
@@ -473,7 +478,7 @@ fn candidate_matches(
                 ..
             },
             PreparedCandidate::Metrics { locations, .. },
-        ) => matches_unique_or_home(required, locations),
+        ) => required.is_subset(locations),
         (
             AttackKind::Frequency | AttackKind::Probability,
             PreparedInstance::Metrics {
@@ -543,6 +548,7 @@ fn append_force_rows(
     }
 }
 
+/// Records one instance's risk: as rows when forcing instances, otherwise in the running maximum.
 fn push_result(
     force_rows: &mut Vec<ForceRow>,
     force_instances: bool,
@@ -597,7 +603,16 @@ fn flatten_result(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Privacy risk of each user in `target_user_indices` under one attack.
+///
+/// User `u` owns positions `ends[u - 1]..ends[u]`, which are row numbers, or positions in
+/// `indices` if given. `location_ids` are H3 cells; rows with [`INVALID_CELL`], null or
+/// non-finite coordinates are ignored. `tolerance` applies to the frequency, probability and
+/// proportion attacks. Users with no data are left out.
+///
+/// 1. Collect each user's visits and summarise them for the attack.
+/// 2. For each target, take every combination of `knowledge_length` items.
+/// 3. Count the users matching the combination; the risk is one over that count.
 pub fn privacy_assess_risk_impl(
     latitudes: &[f64],
     longitudes: &[f64],
