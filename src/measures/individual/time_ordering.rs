@@ -6,7 +6,7 @@
 //! 2. Scatter the keys into one contiguous group per user, in parallel.
 //! 3. Sort each group and strip the timestamps, leaving row numbers.
 //!
-//! Ties keep row order. Null timestamps ([`NULL_SENTINEL`]) come first.
+//! Ties keep row order. Null timestamps (`i64::MIN`) come first.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
