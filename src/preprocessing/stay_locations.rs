@@ -79,7 +79,8 @@ fn dedup_consecutive(lats: &[f64], lngs: &[f64], times: &[f64]) -> (Vec<f64>, Ve
 ///    stop if at least `minutes_for_a_stop` passed. The point becomes the new anchor.
 /// 3. If `min_speed_kmh` is finite, trim fast points off the end of the stop. "Speed" here is
 ///    the distance from the anchor over the time since it.
-/// 4. With `include_last`, the final row closes a stop whatever its distance and duration.
+/// 4. With `include_last`, the final row ends the open stop whatever its distance. The minimum
+///    duration still applies.
 #[allow(clippy::too_many_arguments)]
 fn detect_stops_for_user_core(
     lats: &[f64],

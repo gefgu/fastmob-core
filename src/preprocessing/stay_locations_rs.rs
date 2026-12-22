@@ -2,7 +2,8 @@
 //! [`stay_locations`](super::stay_locations).
 //!
 //! It differs from that one: no de-duplication, strict `>` thresholds, a different trimming
-//! rule, and the last row always closes a stop.
+//! rule, and the last row always ends the open stop whatever its distance (the minimum duration
+//! still applies).
 
 use rayon::prelude::*;
 

@@ -4,10 +4,9 @@
 //!
 //! 1. Pick the primary home.
 //! 2. Split the rows, which must be in time order, into UTC days by start time.
-//! 3. Build each day's node sequence. It starts where the previous day ended if that was the
-//!    primary home, left before 03:00 or during 23:00, and otherwise at the primary home.
-//!    Repeats are dropped. If it does not end at a home, it is closed with the next day's first
-//!    visit (a home started before 03:00) or with the primary home.
+//! 3. Build each day's node sequence. It starts at the primary home. Repeats are dropped. If it
+//!    does not end at a home, it is closed with the next day's first visit (a home started
+//!    before 03:00) or with the primary home.
 //! 4. Turn consecutive nodes into edges and canonicalise the graph, so days with the same shape
 //!    get the same id.
 //!
@@ -259,6 +258,9 @@ fn compute_primary_home(
 }
 
 /// Was the previous visit a stay at the primary home that lasted into the night?
+///
+/// The answer does not affect results: when it is yes, the day starts at that node, which is the
+/// primary home it would start at anyway.
 #[inline]
 fn previous_primary_home_bleeds_into_today(
     user_idx: usize,

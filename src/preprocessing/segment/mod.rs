@@ -224,6 +224,8 @@ fn is_valid_segment_row<T: Timestamp>(
 }
 
 /// Segment id of every row, for users given as `(start, end)` row ranges.
+///
+/// The ranges must not overlap (only debug builds check that).
 pub fn segment_trajectory_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -233,16 +235,20 @@ pub fn segment_trajectory_impl<T: Timestamp>(
     config: &SegmentConfig,
 ) -> Vec<u32> {
     let mut out = vec![0u32; latitudes.len()];
-    par_for_each_range_mut(&mut out, ranges, |start, end, user_out| {
-        user_out.copy_from_slice(&segment_user_slice(
-            &latitudes[start..end],
-            &longitudes[start..end],
-            &timestamps[start..end],
-            bucket_ids.map(|ids| &ids[start..end]),
-            end - start,
-            config,
-        ));
-    });
+    // SAFETY: the ranges must not overlap. This is not enforced here: it is this function's
+    // documented requirement on its callers, whose ranges are one per user.
+    unsafe {
+        par_for_each_range_mut(&mut out, ranges, |start, end, user_out| {
+            user_out.copy_from_slice(&segment_user_slice(
+                &latitudes[start..end],
+                &longitudes[start..end],
+                &timestamps[start..end],
+                bucket_ids.map(|ids| &ids[start..end]),
+                end - start,
+                config,
+            ));
+        });
+    }
     out
 }
 

@@ -285,13 +285,17 @@ pub(crate) fn is_valid_point(
 
 /// Runs `f(start, end, &mut out[start..end])` for every range, in parallel.
 ///
-/// The ranges need not be sorted or cover `out`, but must not overlap (only debug builds check
-/// that).
+/// The ranges need not be sorted or cover `out`.
+///
+/// # Safety
+///
+/// The ranges must not overlap, or two threads get mutable slices of the same elements. Only
+/// debug builds check this.
 ///
 /// # Panics
 ///
 /// If a range is reversed or ends past `out`.
-pub(crate) fn par_for_each_range_mut<T: Send>(
+pub(crate) unsafe fn par_for_each_range_mut<T: Send>(
     out: &mut [T],
     ranges: &[(usize, usize)],
     f: impl Fn(usize, usize, &mut [T]) + Sync,

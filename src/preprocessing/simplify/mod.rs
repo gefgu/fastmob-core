@@ -112,6 +112,8 @@ fn simplify_user_slice(
 }
 
 /// Keep flag of every row, for users given as `(start, end)` row ranges.
+///
+/// The ranges must not overlap (only debug builds check that).
 pub fn simplify_trajectory_impl(
     latitudes: &[f64],
     longitudes: &[f64],

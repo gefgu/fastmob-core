@@ -6,7 +6,7 @@
 use super::greedy::is_consistent_pair;
 
 /// Splits the points into runs whose adjacent pairs are all consistent, and keeps the runs longer
-/// than `min_seg_size`. A single point is always kept.
+/// than `min_seg_size`. A trajectory of fewer than two points is kept as is.
 pub fn zheng_keep_mask(
     lats: &[f64],
     lngs: &[f64],

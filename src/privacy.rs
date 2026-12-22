@@ -108,7 +108,8 @@ pub enum AttackKind {
     Probability,
     /// Some locations with their visit counts relative to the most visited of them.
     Proportion,
-    /// The two most visited locations.
+    /// The two least visited locations (one if there is only one), despite the name. This is
+    /// what scikit-mobility's home and work attack does.
     HomeWork,
 }
 
@@ -611,7 +612,9 @@ fn flatten_result(
 /// proportion attacks. Users with no data are left out.
 ///
 /// 1. Collect each user's visits and summarise them for the attack.
-/// 2. For each target, take every combination of `knowledge_length` items.
+/// 2. For each target, take every combination of `knowledge_length` items. `HomeWork` ignores
+///    `knowledge_length` (which must still be non-zero): its two locations are the only
+///    combination.
 /// 3. Count the users matching the combination; the risk is one over that count.
 pub fn privacy_assess_risk_impl(
     latitudes: &[f64],

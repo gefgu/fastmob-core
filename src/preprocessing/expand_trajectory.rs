@@ -208,10 +208,10 @@ fn expand_5min_with_imputation_for_user(
             }
         });
         if let Some(location) = location {
-            let is_known = !seen.insert(location);
+            let is_return = !seen.insert(location);
             match &mut current_run {
-                Some((_, run_location, run_length, run_is_known))
-                    if *run_location == location && *run_is_known == is_known =>
+                Some((_, run_location, run_length, run_is_return))
+                    if *run_location == location && *run_is_return == is_return =>
                 {
                     *run_length += 1;
                 }
@@ -219,7 +219,7 @@ fn expand_5min_with_imputation_for_user(
                     if let Some(run) = current_run.take() {
                         result.push((run.0, run.1, run.2));
                     }
-                    current_run = Some((t, location, 1, is_known));
+                    current_run = Some((t, location, 1, is_return));
                 }
             }
         }

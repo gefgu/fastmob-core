@@ -158,6 +158,8 @@ fn filter_user_slice_into(
 }
 
 /// Keep flag of every row, for users given as `(start, end)` row ranges.
+///
+/// The ranges must not overlap (only debug builds check that).
 pub fn filter_trajectory_impl(
     latitudes: &[f64],
     longitudes: &[f64],

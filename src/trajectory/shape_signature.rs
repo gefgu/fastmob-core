@@ -4,8 +4,8 @@
 //! For each level `d` in `1..=depth`, the trajectory is resampled at `d + 1` points evenly
 //! spaced along its length, and the `d` straight-line distances between neighbouring samples
 //! are divided by the total length. The levels are concatenated, giving
-//! `depth * (depth + 1) / 2` values in `[0, 1]` that describe the shape regardless of where,
-//! how it is rotated, how big it is or how fast it was travelled.
+//! `depth * (depth + 1) / 2` values in `[0, 1]` that describe the shape regardless of where it
+//! is, how it is rotated, how big it is or how fast it was travelled.
 
 use rayon::prelude::*;
 

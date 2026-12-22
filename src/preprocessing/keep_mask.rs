@@ -7,6 +7,8 @@ use rayon::prelude::*;
 use crate::utils::helpers::{debug_assert_unique_indices, is_valid_point, par_for_each_range_mut};
 
 /// Runs `flag_user` on every `(start, end)` range. Rows outside all ranges are kept.
+///
+/// The ranges must not overlap (only debug builds check that).
 pub(super) fn keep_mask_for_ranges(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -15,14 +17,18 @@ pub(super) fn keep_mask_for_ranges(
     flag_user: impl Fn(&[f64], &[f64], &[f64], &mut [bool]) + Sync,
 ) -> Vec<bool> {
     let mut mask = vec![true; latitudes.len()];
-    par_for_each_range_mut(&mut mask, ranges, |start, end, keep| {
-        flag_user(
-            &latitudes[start..end],
-            &longitudes[start..end],
-            &timestamps_s[start..end],
-            keep,
-        )
-    });
+    // SAFETY: the ranges must not overlap. This is not enforced here: it is passed on to the
+    // callers of the public `*_trajectory_impl` functions, whose ranges are one per user.
+    unsafe {
+        par_for_each_range_mut(&mut mask, ranges, |start, end, keep| {
+            flag_user(
+                &latitudes[start..end],
+                &longitudes[start..end],
+                &timestamps_s[start..end],
+                keep,
+            )
+        });
+    }
     mask
 }
 

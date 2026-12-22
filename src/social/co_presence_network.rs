@@ -156,9 +156,10 @@ pub fn event_graphs(
             let mut active: FxHashMap<u32, usize> = FxHashMap::default();
             let mut edges = FxHashSet::default();
             for current in intervals {
-                // Stays come in start order, so an earlier one overlaps long enough exactly
-                // if it ends at or after this. `active` counts each user's live stays, so a
-                // user with several is paired once.
+                // Every retained stay lasts at least `min_contact_ms` and stays come in start
+                // order, so an earlier one overlaps this one long enough exactly if it ends at
+                // or after `required_end`. `active` counts each user's live stays, so a user
+                // with several is paired once.
                 let required_end = current.start + min_contact_ms;
                 while let Some(&Reverse((end, user))) = expiry.peek() {
                     if end >= required_end {

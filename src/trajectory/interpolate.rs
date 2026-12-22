@@ -201,7 +201,8 @@ fn fit_cubic_spline(times: &[f64], lats: &[f64], lngs: &[f64]) -> Option<CubicSp
 ///
 /// # Panics
 ///
-/// Panics if a spline node is NaN. The entry points skip or forbid non-finite timestamps.
+/// Panics if a spline node is NaN. The indexed entry point skips non-finite timestamps; the
+/// presorted one assumes clean input.
 fn cubic_spline_point(spline: &CubicSplineFit, t0: f64, t_new: f64) -> Option<(f64, f64)> {
     let (sp_times, lat_m, sp_lats, lng_m, sp_lngs) = spline;
     match sp_times.binary_search_by(|probe| probe.partial_cmp(&t0).unwrap()) {
