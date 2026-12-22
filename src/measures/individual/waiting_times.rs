@@ -6,18 +6,10 @@
 use rayon::prelude::*;
 
 use super::{fill_per_user, flatten_per_user};
-use crate::utils::helpers::user_range;
+use crate::utils::helpers::{user_range, validate_mask};
 use crate::utils::{validate_ends, validate_indexed_ends};
 
 type WaitingTimesResult = Result<(Vec<usize>, Vec<usize>, Vec<f64>), String>;
-
-/// Checks that a validity mask, if given, has one entry per timestamp.
-fn validate_mask(valid_rows: Option<&[bool]>, rows: usize) -> Result<(), String> {
-    if valid_rows.is_some_and(|valid| valid.len() != rows) {
-        return Err("valid_rows and timestamps must have the same length".to_string());
-    }
-    Ok(())
-}
 
 /// The rows of `indices` that are not null and have a finite timestamp.
 fn timed_rows(timestamps_s: &[f64], valid_rows: Option<&[bool]>, indices: &[usize]) -> Vec<usize> {
@@ -101,7 +93,7 @@ pub fn waiting_times_indexed_impl(
     valid_rows: Option<&[bool]>,
 ) -> WaitingTimesResult {
     validate_indexed_ends(timestamps_s.len(), indices, ends)?;
-    validate_mask(valid_rows, timestamps_s.len())?;
+    validate_mask(valid_rows, timestamps_s.len(), "timestamps")?;
 
     // With no row to skip, the output size is known and can be filled in place.
     if valid_rows.is_none() && indices.iter().all(|&idx| timestamps_s[idx].is_finite()) {
@@ -135,7 +127,7 @@ pub fn waiting_times_indexed_flat_impl(
     valid_rows: Option<&[bool]>,
 ) -> Result<Vec<f64>, String> {
     validate_indexed_ends(timestamps_s.len(), indices, ends)?;
-    validate_mask(valid_rows, timestamps_s.len())?;
+    validate_mask(valid_rows, timestamps_s.len(), "timestamps")?;
 
     let mut waits = Vec::new();
     for i in 0..ends.len() {

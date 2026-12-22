@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use super::{fill_per_user, flatten_per_user};
 use crate::utils::haversine::{adjacent_haversine_distances_into_km, haversine_km};
-use crate::utils::helpers::is_valid_point;
+use crate::utils::helpers::{is_valid_point, user_range};
 use crate::utils::{ranges_from_ends, validate_coord_ranges, validate_indexed_coord_ends_u64};
 
 type JumpLengthsPresortedResult = Result<(Vec<usize>, Vec<usize>, Vec<f64>), String>;
@@ -120,9 +120,10 @@ pub fn jump_lengths_indexed_impl(
     let grouped_values: Vec<Vec<f64>> = (0..ends.len())
         .into_par_iter()
         .map(|i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
-            jump_lengths_for_indexed_range(latitudes, longitudes, indices, start, end, valid_rows)
+            let rows = user_range(ends, i);
+            jump_lengths_for_indexed_range(
+                latitudes, longitudes, indices, rows.start, rows.end, valid_rows,
+            )
         })
         .collect();
     if profile {

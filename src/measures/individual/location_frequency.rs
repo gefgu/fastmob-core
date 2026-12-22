@@ -12,7 +12,7 @@
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-use crate::utils::helpers::user_range;
+use crate::utils::helpers::{user_range, validate_mask};
 use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 
 /// `(lat, lng, visits)` of each location of one user.
@@ -123,14 +123,6 @@ fn collect_presorted(
         .collect()
 }
 
-/// Checks that a validity mask, if given, has one entry per coordinate row.
-fn validate_mask(valid_rows: Option<&[bool]>, rows: usize) -> Result<(), String> {
-    if valid_rows.is_some_and(|valid| valid.len() != rows) {
-        return Err("valid_rows and coordinates must have the same length".to_string());
-    }
-    Ok(())
-}
-
 /// Visit counts per user for indexed input ("data" shape).
 pub fn location_frequency_indexed_impl(
     latitudes: &[f64],
@@ -232,7 +224,7 @@ fn location_frequency_locs_for_indexed(
     valid_rows: Option<&[bool]>,
 ) -> Result<Vec<UserLocations>, String> {
     validate_indexed_coord_ends(latitudes, longitudes, indices, ends)?;
-    validate_mask(valid_rows, latitudes.len())?;
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
     Ok(collect_indexed(
         latitudes,
         longitudes,
@@ -270,7 +262,7 @@ fn location_frequency_locs_for_presorted(
     valid_rows: Option<&[bool]>,
 ) -> Result<Vec<UserLocations>, String> {
     validate_coord_ends(latitudes, longitudes, ends)?;
-    validate_mask(valid_rows, latitudes.len())?;
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
     Ok(collect_presorted(latitudes, longitudes, ends, |idx| {
         valid_rows.is_none_or(|v| v[idx])
     }))

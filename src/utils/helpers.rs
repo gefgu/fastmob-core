@@ -265,10 +265,23 @@ pub fn all_finite(values: &[f64]) -> bool {
     })
 }
 
-/// Rows of user `i` for cumulative `ends`.
-pub(crate) fn user_range(ends: &[usize], i: usize) -> Range<usize> {
-    let start = if i == 0 { 0 } else { ends[i - 1] };
+/// Rows of user `i` for cumulative `ends` (`usize` or `u64` offsets).
+pub(crate) fn user_range<T: Copy + Default>(ends: &[T], i: usize) -> Range<T> {
+    let start = if i == 0 { T::default() } else { ends[i - 1] };
     start..ends[i]
+}
+
+/// Checks that a validity mask, if given, has one entry for each of the `rows` rows. `column`
+/// names the data it must match, for the error message.
+pub(crate) fn validate_mask(
+    valid_rows: Option<&[bool]>,
+    rows: usize,
+    column: &str,
+) -> Result<(), String> {
+    if valid_rows.is_some_and(|valid| valid.len() != rows) {
+        return Err(format!("valid_rows and {column} must have the same length"));
+    }
+    Ok(())
 }
 
 /// `true` if row `idx` is not null and has finite coordinates.

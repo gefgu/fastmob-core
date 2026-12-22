@@ -14,7 +14,9 @@ use std::str::FromStr;
 use rayon::prelude::*;
 
 use crate::constants::NULL_SENTINEL;
-use crate::utils::helpers::{debug_assert_unique_indices, is_valid_point, par_for_each_range_mut};
+use crate::utils::helpers::{
+    debug_assert_unique_indices, is_valid_point, par_for_each_range_mut, user_range,
+};
 
 /// A timestamp column a kernel can read without converting it first: `f64` seconds or `i64`
 /// milliseconds.
@@ -296,13 +298,12 @@ pub fn segment_trajectory_indexed_impl<T: Timestamp>(
             )
         },
         |(valid_flags_buf, lat_buf, lng_buf, time_buf, bucket_buf), i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
-            if start >= end {
+            let range = user_range(ends, i);
+            if range.is_empty() {
                 return;
             }
 
-            let user_indices = &sorted_indices[start..end];
+            let user_indices = &sorted_indices[range];
             valid_flags_buf.clear();
             lat_buf.clear();
             lng_buf.clear();

@@ -4,7 +4,9 @@
 
 use rayon::prelude::*;
 
-use crate::utils::helpers::{debug_assert_unique_indices, is_valid_point, par_for_each_range_mut};
+use crate::utils::helpers::{
+    debug_assert_unique_indices, is_valid_point, par_for_each_range_mut, user_range,
+};
 
 /// Runs `flag_user` on every `(start, end)` range. Rows outside all ranges are kept.
 ///
@@ -70,9 +72,8 @@ pub(super) fn keep_mask_for_indexed(
     (0..ends.len()).into_par_iter().for_each_init(
         buffers,
         |(rows, lats, lngs, times, keep), user| {
-            let start = if user == 0 { 0 } else { ends[user - 1] };
-            let end = ends[user];
-            if start >= end {
+            let range = user_range(ends, user);
+            if range.is_empty() {
                 return;
             }
             let set_flag = |idx: usize, flag: bool| {
@@ -88,7 +89,7 @@ pub(super) fn keep_mask_for_indexed(
             lats.clear();
             lngs.clear();
             times.clear();
-            for &idx in &sorted_indices[start..end] {
+            for &idx in &sorted_indices[range] {
                 if is_valid_point(latitudes, longitudes, valid_rows, idx)
                     && timestamps_s[idx].is_finite()
                 {
