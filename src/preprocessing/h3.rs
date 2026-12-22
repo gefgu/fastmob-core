@@ -1,30 +1,15 @@
-//! Batch lat/lng -> H3 cell conversion.
-//!
-//! `h3o`'s per-point `LatLng::to_cell` is the same algorithm h3-py's scalar
-//! `latlng_to_cell` uses, but calling it from a Python `for`/list-comprehension
-//! loop pays Python-call overhead per row. Trajectory datasets with tens to
-//! hundreds of millions of rows need this converted in bulk, so it's run here
-//! across all rows in one call, in parallel.
+//! Batch conversion between coordinates and H3 cells, in parallel.
 
 use h3o::{CellIndex, LatLng, Resolution};
 use rayon::prelude::*;
 
-/// `u64::MAX` is not a valid H3 cell index (the top reserved bits are never
-/// all-1 for a valid cell), so it doubles as the "invalid input" sentinel for
-/// non-finite/out-of-range lat/lng or an explicitly-masked-out row -- callers
-/// are expected to treat it the same way they already treat a missing/NaN
-/// location.
+/// Marks a row without a location; no valid H3 index has all bits set.
 pub const INVALID_CELL: u64 = u64::MAX;
 
-/// Converts `(lat, lng)` pairs (degrees) to H3 cell indices at `resolution`,
-/// in parallel. Invalid coordinates map to [`INVALID_CELL`] rather than
-/// failing the whole batch, since real-world mobility data routinely has a
-/// few bad rows mixed into an otherwise valid column.
+/// The H3 cell of each `(lat, lng)` in degrees.
 ///
-/// `valid_rows`, when provided, marks rows that must be treated as invalid
-/// regardless of their (lat, lng) bit pattern -- this lets the Arrow binding
-/// honor real Arrow null slots rather than relying on NaN sentinel bytes,
-/// which a null Arrow slot's underlying buffer is not guaranteed to contain.
+/// Invalid coordinates, and rows where `valid_rows` is false, give [`INVALID_CELL`]. The mask is
+/// needed because the value under an Arrow null is arbitrary.
 pub fn batch_latlng_to_cells(
     lats: &[f64],
     lngs: &[f64],
@@ -45,16 +30,8 @@ pub fn batch_latlng_to_cells(
         .collect()
 }
 
-/// Converts `(lat, lng)` pairs directly to `(cell, center_lat, center_lng)`
-/// in one parallel pass.
-///
-/// Equivalent to calling [`batch_latlng_to_cells`] followed by
-/// [`batch_cells_to_latlng`] on its output, but callers that need both the
-/// cell index and its center coordinates (rather than just one or the
-/// other) avoid a second full traversal of the data and a second rayon
-/// dispatch by computing the center from the cell within the same per-row
-/// closure. Invalid coordinates map to [`INVALID_CELL`] and NaN centers,
-/// matching the two-call behavior exactly.
+/// [`batch_latlng_to_cells`] followed by [`batch_cells_to_latlng`] in one pass:
+/// `(cells, centre_lats, centre_lngs)`.
 pub fn batch_latlng_to_h3_centered(
     lats: &[f64],
     lngs: &[f64],
@@ -91,8 +68,7 @@ pub fn batch_latlng_to_h3_centered(
     (out_cells, out_lats, out_lngs)
 }
 
-/// Convert H3 cell indices to their fixed geographic centers in parallel.
-/// Invalid or masked cells produce NaN coordinates.
+/// The centre of each cell as `(lats, lngs)`; NaN for invalid or masked cells.
 pub fn batch_cells_to_latlng(cells: &[u64], valid_rows: Option<&[bool]>) -> (Vec<f64>, Vec<f64>) {
     let centers: Vec<(f64, f64)> = cells
         .par_iter()

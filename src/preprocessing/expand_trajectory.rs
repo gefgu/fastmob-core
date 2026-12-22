@@ -1,18 +1,16 @@
+//! Expands stays `(start, end)` into one row per 5-minute mark, optionally filling gaps.
+
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
-/// (user_range_idx, timestamp_ms, source_row_idx) -- one triple per emitted
-/// 5-minute slice. `source_row_idx` is the original input row that produced
-/// the slice, so the Python side can `pc.take` any per-row column (location,
-/// purpose, ...) it needs without this kernel knowing about them at all.
+use crate::constants::NULL_SENTINEL;
+use crate::utils::helpers::user_range;
+
+/// `(user_range_idx, timestamp_ms, source_row_idx)`, one entry per 5-minute mark.
+/// `source_row_idx` lets the caller take any other column of the stay.
 pub type ExpandTrajectoryBatchResult = (Vec<usize>, Vec<i64>, Vec<usize>);
 
 const FIVE_MIN_MS: i64 = 5 * 60 * 1000;
-
-/// `fastmob.utils._common._extract_timestamps`'s null-datetime-row sentinel
-/// (`i64::MIN`), matched exactly -- see that function's docstring for why a
-/// sentinel is used instead of a nullable Arrow array here.
-const NULL_TIMESTAMP_SENTINEL_MS: i64 = i64::MIN;
 
 fn ceil_5min_ms(t: i64) -> i64 {
     let rem = t.rem_euclid(FIVE_MIN_MS);
@@ -28,13 +26,10 @@ struct ExpandedRow {
     source_row_idx: usize,
 }
 
-/// Expands one user's (start_ms, end_ms) intervals into 5-minute-aligned
-/// slices between `ceil_5min(start)` and `floor_5min(end)` inclusive.
-/// `user_indices` must already be ordered by (start_timestamp, original row
-/// index) -- exactly what `time_ordered_user_indices` produces -- so that
-/// "keep the first input occurrence" dedup (a `HashSet` on timestamp alone,
-/// since this runs per-user there's no cross-user key collision to worry
-/// about) matches the original row order deterministically, including ties.
+/// The 5-minute marks from the start to the end (both rounded inwards) of each of one user's
+/// stays. A mark covered twice belongs to the first stay.
+///
+/// `user_indices` must be ordered by start time, then row.
 fn expand_5min_for_user(
     start_ms: &[i64],
     end_ms: &[i64],
@@ -45,7 +40,7 @@ fn expand_5min_for_user(
     for &idx in user_indices {
         let start = start_ms[idx];
         let end = end_ms[idx];
-        if start == NULL_TIMESTAMP_SENTINEL_MS || end == NULL_TIMESTAMP_SENTINEL_MS {
+        if start == NULL_SENTINEL || end == NULL_SENTINEL {
             continue;
         }
         let mut t = ceil_5min_ms(start);
@@ -63,6 +58,7 @@ fn expand_5min_for_user(
     rows
 }
 
+/// Expands every user's stays; user `u` owns `sorted_indices[ends[u - 1]..ends[u]]`.
 pub fn expand_5min_trajectory_batch_indexed_impl(
     start_ms: &[i64],
     end_ms: &[i64],
@@ -71,11 +67,7 @@ pub fn expand_5min_trajectory_batch_indexed_impl(
 ) -> ExpandTrajectoryBatchResult {
     let per_user_rows: Vec<Vec<ExpandedRow>> = (0..ends.len())
         .into_par_iter()
-        .map(|i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
-            expand_5min_for_user(start_ms, end_ms, &sorted_indices[start..end])
-        })
+        .map(|i| expand_5min_for_user(start_ms, end_ms, &sorted_indices[user_range(ends, i)]))
         .collect();
 
     let n: usize = per_user_rows.iter().map(|rows| rows.len()).sum();
@@ -93,44 +85,26 @@ pub fn expand_5min_trajectory_batch_indexed_impl(
 }
 
 // --------------------------------------------------------------------------
-// impute_gaps=True variant: fills missing 5-minute slices between a user's
-// first and last observed slice using per-user "anchor" locations inferred
-// from three fixed hour-of-day windows. Mirrors
-// `fastmob.measures.individual.mobility_profiling._impute_5min_gaps` /
-// `_gap_imputation_anchors` / `_anchor_for_hour` exactly (including Python
-// `max(dict, key=dict.get)`'s tie-break-by-first-insertion-order semantics,
-// replicated below via `AnchorTally`'s `first_seen` field), operating
-// per-user in the same rayon pass as the plain expansion above rather than
-// as a separate Python post-pass over the flattened ~24M-row output.
-/// (user_range_idx, run_start_timestamp_ms, location_code, run_length) --
-/// one quadruple per *maximal run of consecutive same-location slices*
-/// (observed and/or imputed), not one row per slice. Safe to collapse this
-/// way because the only downstream consumer
-/// (`intermittance_and_degree_of_return`'s block-length aggregation in
-/// `fastmob/measures/individual/mobility_profiling.py`) only cares about
-/// row-adjacency and per-block row counts, never real elapsed time within a
-/// block -- a skipped (un-anchored) gap slice produces no row in the
-/// uncompressed form either, so it never breaks adjacency there, and
-/// therefore never needs to break a compressed run here. `run_length` sums
-/// to what the uncompressed slice count would have been; the caller turns
-/// `.count()` into `.sum(run_length)` to get identical block lengths.
-/// Collapses a `home`-anchored 3-hour nightly stretch (36 slices) into one
-/// row instead of 36 -- the dominant source of `impute_gaps=True`'s
-/// otherwise-unbounded memory growth for users with a long, sparse
-/// check-in history (see `measures_notes.md` in fastmob_benchmarks for the
-/// concrete before/after).
+// The variant with gap imputation: marks without a stay get the location the
+// user usually has at that hour ("anchor"), for three fixed hour windows.
+// --------------------------------------------------------------------------
+
+/// `(user_range_idx, run_start_timestamp_ms, location_code, run_length)`, one entry per run of
+/// marks at the same location rather than per mark.
+///
+/// Mobility profiling only needs adjacency and run lengths, and the compression keeps long
+/// imputed stretches from exhausting memory. Marks with no location produce nothing and do not
+/// end a run.
 pub type ExpandTrajectoryWithImputationBatchResult = (Vec<usize>, Vec<i64>, Vec<u32>, Vec<u32>);
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
 
-/// UTC-equivalent hour-of-day (0-23) for a millisecond timestamp, matching
-/// `fastmob.utils._common._extract_timestamps`'s ms-since-epoch convention
-/// (naive datetimes are treated as UTC-equivalent), which is exactly what a
-/// naive pandas `Timestamp.hour` reads for the same wall-clock value.
+/// Hour of day (0-23), naive timestamps being read as UTC.
 fn hour_of_day(timestamp_ms: i64) -> u32 {
     timestamp_ms.div_euclid(HOUR_MS).rem_euclid(24) as u32
 }
 
+/// The hour windows in which a user's usual location is learnt.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum AnchorWindow {
     Home,
@@ -147,10 +121,8 @@ fn anchor_window_for_hour(hour: u32) -> Option<AnchorWindow> {
     }
 }
 
-/// Tracks (count, first-insertion-position) per location so ties resolve
-/// the same way Python's `max(dict, key=dict.get)` does: the location whose
-/// *first* occurrence (in the window's row-iteration order) came earliest
-/// wins among equally-frequent candidates.
+/// Visits per location in one window. Ties go to the location seen first, as Python's
+/// `max(dict, key=dict.get)` would.
 #[derive(Default)]
 struct AnchorTally {
     counts: HashMap<u32, (u64, usize)>,
@@ -178,13 +150,12 @@ impl AnchorTally {
     }
 }
 
-/// Expands one user's intervals (as [`expand_5min_for_user`] does), fills
-/// gaps in `[first_observed, last_observed]` using hour-window anchors, and
-/// run-length-encodes the result: `(run_start_ms, location_code,
-/// run_length)`, one entry per maximal run of consecutive same-location
-/// slices. See [`ExpandTrajectoryWithImputationBatchResult`]'s docs for why
-/// collapsing this way is safe (a skipped/un-anchored gap slice never
-/// breaks a run, matching the uncompressed form's row-adjacency semantics).
+/// The runs `(run_start_ms, location_code, run_length)` of one user.
+///
+/// 1. Expand the stays as [`expand_5min_for_user`] does.
+/// 2. Find the most common location of each anchor window.
+/// 3. Walk every mark from the first to the last observed, filling gaps with the anchor of its
+///    hour, and run-length encode.
 fn expand_5min_with_imputation_for_user(
     start_ms: &[i64],
     end_ms: &[i64],
@@ -219,19 +190,12 @@ fn expand_5min_with_imputation_for_user(
     let first_timestamp = observed.first().unwrap().0;
     let last_timestamp = observed.last().unwrap().0;
 
-    // Tracks, per user, every location seen so far in this walk -- a
-    // location's very first-ever slice is this user's "exploration" of it;
-    // every later slice of the same location (even the very next one) is a
-    // "return". `intermittance_and_degree_of_return`'s block detection
-    // needs that transition to land between two separate blocks even when
-    // the location doesn't change (e.g. `home` observed once, then imputed
-    // solidly afterward: the first `home` slice is its own 1-slice
-    // exploration block, every subsequent `home` slice is one return
-    // block) -- so a run may only absorb a slice when *both* the location
-    // and this explore/return state match the run's, not location alone.
+    // The first mark ever at a location is its exploration and later ones are returns. A run
+    // must not mix the two, even at the same location.
     let mut seen: HashSet<u32> = HashSet::default();
     let mut result: Vec<(i64, u32, u32)> = Vec::new();
-    let mut current_run: Option<(i64, u32, u32, bool)> = None; // (run_start_ms, location_code, run_length, is_known)
+    // (run_start_ms, location_code, run_length, is_return)
+    let mut current_run: Option<(i64, u32, u32, bool)> = None;
 
     let mut t = first_timestamp;
     while t <= last_timestamp {
@@ -244,7 +208,7 @@ fn expand_5min_with_imputation_for_user(
             }
         });
         if let Some(location) = location {
-            let is_known = !seen.insert(location); // insert() returns false if already present
+            let is_known = !seen.insert(location);
             match &mut current_run {
                 Some((_, run_location, run_length, run_is_known))
                     if *run_location == location && *run_is_known == is_known =>
@@ -259,9 +223,6 @@ fn expand_5min_with_imputation_for_user(
                 }
             }
         }
-        // A skipped slice (no observation, no anchor) leaves `current_run`
-        // untouched -- it doesn't start a new run or close the current one,
-        // matching the uncompressed form (no row at all for that slice).
         t += FIVE_MIN_MS;
     }
     if let Some(run) = current_run.take() {
@@ -270,6 +231,7 @@ fn expand_5min_with_imputation_for_user(
     result
 }
 
+/// [`expand_5min_trajectory_batch_indexed_impl`] with gaps filled, run-length encoded.
 pub fn expand_5min_trajectory_with_imputation_batch_indexed_impl(
     start_ms: &[i64],
     end_ms: &[i64],
@@ -280,13 +242,11 @@ pub fn expand_5min_trajectory_with_imputation_batch_indexed_impl(
     let per_user_runs: Vec<Vec<(i64, u32, u32)>> = (0..ends.len())
         .into_par_iter()
         .map(|i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
             expand_5min_with_imputation_for_user(
                 start_ms,
                 end_ms,
                 location_codes,
-                &sorted_indices[start..end],
+                &sorted_indices[user_range(ends, i)],
             )
         })
         .collect();
@@ -358,8 +318,8 @@ mod tests {
 
     #[test]
     fn null_sentinel_rows_are_skipped() {
-        let start = vec![NULL_TIMESTAMP_SENTINEL_MS, 0];
-        let end = vec![NULL_TIMESTAMP_SENTINEL_MS, 0];
+        let start = vec![NULL_SENTINEL, 0];
+        let end = vec![NULL_SENTINEL, 0];
         let sorted_indices = vec![0usize, 1usize];
         let ends = vec![2usize];
         let (_user_idx, ts, src) =

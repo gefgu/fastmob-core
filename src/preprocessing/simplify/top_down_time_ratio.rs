@@ -1,24 +1,11 @@
-//! Top-Down Time Ratio (TD-TR) simplification, an iterative (explicit
-//! stack, not recursive) port of MovingPandas' `TopDownTimeRatioGeneralizer`
-//! (Meratnia & de By, 2004).
+//! Top-Down Time Ratio (Meratnia & de By, 2004), after MovingPandas.
 //!
-//! Unlike Douglas-Peucker, which measures perpendicular distance from a
-//! point to the *spatial* replacement line, TD-TR measures distance from a
-//! point to its *spatiotemporal* projection: the position the trajectory
-//! would be at that point's timestamp if it moved along a straight line at
-//! constant speed between the segment's endpoints. That projection is
-//! computed in the same local planar kilometre plane used by
-//! Douglas-Peucker, matching MovingPandas' own choice of interpolating in
-//! projected Cartesian space rather than along the great circle.
+//! Like Douglas-Peucker, but a point is compared with where it would be at its timestamp if the
+//! segment were travelled at constant speed.
 
 use crate::utils::haversine::project_local_planar_km;
 
-/// Return the 0-based local indices retained by Top-Down Time Ratio
-/// simplification for a single user's trajectory.
-///
-/// `epsilon_km` is the spatiotemporal distance tolerance, in kilometres,
-/// between a point and its time-interpolated position on the candidate
-/// replacement segment.
+/// Indices kept, with `epsilon_km` as the tolerance.
 pub fn top_down_time_ratio_indices(
     lats: &[f64],
     lngs: &[f64],
@@ -35,9 +22,7 @@ pub fn top_down_time_ratio_indices(
     keep[0] = true;
     keep[n - 1] = true;
 
-    // Explicit stack of inclusive (start, end) index ranges still needing
-    // subdivision, mirroring the recursive `td_tr` reference implementation
-    // without recursion.
+    // Ranges still to split, as an explicit stack instead of recursion.
     let mut stack: Vec<(usize, usize)> = vec![(0, n - 1)];
 
     while let Some((start, end)) = stack.pop() {

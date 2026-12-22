@@ -1,27 +1,14 @@
-//! Imai-Iri simplification (Imai & Iri, 1988): builds the full feasible-edge
-//! table using the shared [`super::corridor::farthest_feasible_index`] Wedge
-//! primitive, then finds the minimum-segment path from the first to the
-//! last point.
+//! Imai-Iri simplification (Imai & Iri, 1988): few segments within a distance tolerance.
 //!
-//! For a fixed anchor `i`, feasibility of the candidate segment `(i, j)` is
-//! monotonic in `j`: if all points strictly between `i` and `j` fit within
-//! `tolerance` of segment `i -> j`, removing points further from `j`
-//! (considering a smaller `j`) can only relax the constraint. This means
-//! the reachable set from `i` is exactly the contiguous range
-//! `(i, farthest_feasible_index(i)]`, so the minimum-segment path can be
-//! found with a standard greedy interval-covering scan (at each anchor,
-//! jump to whichever reachable index has the farthest onward reach) instead
-//! of a general-purpose shortest-path search.
+//! 1. For every point, find how far the wedge test ([`super::corridor`]) lets a segment reach.
+//! 2. Treating every nearer point as reachable too, cover the trajectory with the fewest jumps:
+//!    from each anchor, go to the reachable point that reaches farthest.
 
 use crate::utils::haversine::project_local_planar_km;
 
 use super::corridor::farthest_feasible_index;
 
-/// Return the 0-based local indices retained by Imai-Iri simplification for
-/// a single user's trajectory.
-///
-/// `epsilon_km` is the maximum perpendicular distance, in kilometres,
-/// allowed between an original point and its nearest retained segment.
+/// Indices kept, with `epsilon_km` as the tolerance.
 pub fn imai_iri_indices(lats: &[f64], lngs: &[f64], epsilon_km: f64) -> Vec<usize> {
     let n = lats.len();
     if n <= 2 {

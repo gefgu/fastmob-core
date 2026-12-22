@@ -1,19 +1,16 @@
-// Alternative stay-locations implementation (not exposed to Python).
-// Kept for reference; core logic only.
+//! An older stay detector, kept for Rust callers; the Python package uses
+//! [`stay_locations`](super::stay_locations).
+//!
+//! It differs from that one: no de-duplication, strict `>` thresholds, a different trimming
+//! rule, and the last row always closes a stop.
+
 use rayon::prelude::*;
 
+use super::stay_locations::{StayLocationsBatchResult, Stop, flatten_stops};
 use crate::utils::haversine::haversine_km;
 use crate::utils::helpers::median_slice_in_place;
 
-type StayLocationsBatchResult = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<usize>);
-
-struct Stop {
-    lat: f64,
-    lng: f64,
-    entry_time_s: f64,
-    leaving_time_s: f64,
-}
-
+/// Stops of one user's time-ordered rows.
 fn detect_stops_for_user(
     lats: &[f64],
     lngs: &[f64],
@@ -124,6 +121,7 @@ fn detect_stops_for_user(
     stops
 }
 
+/// Stops of every user, given as `(start, end)` ranges of time-ordered rows.
 #[allow(clippy::too_many_arguments)]
 pub fn detect_stay_locations_batch_impl_rs(
     latitudes: &[f64],
@@ -150,28 +148,5 @@ pub fn detect_stay_locations_batch_impl_rs(
         })
         .collect();
 
-    let n_stops: usize = per_user_stops.iter().map(|s| s.len()).sum();
-    let mut out_lats = Vec::with_capacity(n_stops);
-    let mut out_lngs = Vec::with_capacity(n_stops);
-    let mut entry_times = Vec::with_capacity(n_stops);
-    let mut leaving_times = Vec::with_capacity(n_stops);
-    let mut user_range_idx = Vec::with_capacity(n_stops);
-
-    for (range_idx, stops) in per_user_stops.iter().enumerate() {
-        for stop in stops {
-            out_lats.push(stop.lat);
-            out_lngs.push(stop.lng);
-            entry_times.push(stop.entry_time_s);
-            leaving_times.push(stop.leaving_time_s);
-            user_range_idx.push(range_idx);
-        }
-    }
-
-    (
-        out_lats,
-        out_lngs,
-        entry_times,
-        leaving_times,
-        user_range_idx,
-    )
+    flatten_stops(per_user_stops)
 }

@@ -1,18 +1,15 @@
-//! Shared Wedge/cone feasibility primitive used by the Chan-Chin and
-//! Imai-Iri simplification algorithms.
+//! The "wedge" test shared by Chan-Chin and Imai-Iri: how far can one straight segment from an
+//! anchor reach?
 //!
-//! Both algorithms need to answer the same question repeatedly: "starting
-//! from anchor point `start`, how far along the trajectory can a single
-//! straight replacement segment extend while staying within `tolerance` of
-//! every point in between?" This module answers that question by
-//! incrementally intersecting, for each candidate point, the cone of
-//! directions through the anchor whose resulting line stays within
-//! `tolerance` of that point (the "wedge"). The candidate segment remains
-//! feasible for as long as the running wedge intersection is non-empty.
+//! Each point farther than the tolerance from the anchor allows only a cone of directions that
+//! pass close enough to it. The cones are intersected point by point, until nothing is left.
+//!
+//! Known limitation: the test asks that the cones still overlap, not that the direction to the
+//! segment's end lies inside them, so a segment can end up farther than the tolerance from a
+//! point it skips.
 
-/// Shift `angle` by a multiple of 2*pi so it lands within `pi` of
-/// `reference`. Used to keep wedge bounds and new candidate directions in
-/// the same angular branch before intersecting them.
+/// `angle` shifted by multiples of 2π to within π of `reference`, so that wedge bounds can be
+/// compared.
 fn normalize_near(angle: f64, reference: f64) -> f64 {
     let two_pi = std::f64::consts::TAU;
     let mut normalized = angle;
@@ -25,20 +22,9 @@ fn normalize_near(angle: f64, reference: f64) -> f64 {
     normalized
 }
 
-/// Return the farthest local index `j` (`start < j < coords.len()`) such
-/// that a single straight segment from `coords[start]` to `coords[j]` stays
-/// within `tolerance` of every point strictly between them, using an
-/// incremental wedge/cone feasibility test.
-///
-/// Points within `tolerance` of the anchor impose no directional
-/// constraint (any line through the anchor already satisfies the tolerance
-/// for them). Points farther than `tolerance` narrow the feasible wedge to
-/// `[theta - alpha, theta + alpha]` around the direction `theta` to that
-/// point, where `alpha = asin(tolerance / distance)`. The segment is
-/// feasible up to (and including) the last point processed before the
-/// running wedge intersection becomes empty.
-///
-/// Returns `start` unchanged when `start` is the last index in `coords`.
+/// The last index reachable from `coords[start]` before the wedge becomes empty (see the module
+/// docs), with `alpha = asin(tolerance / distance)` as each point's half-angle. Returns `start`
+/// if it is the last index.
 pub fn farthest_feasible_index(coords: &[(f64, f64)], start: usize, tolerance: f64) -> usize {
     let n = coords.len();
     if start + 1 >= n {

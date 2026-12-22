@@ -1,17 +1,29 @@
+//! Stay (stop) detection with the sliding-window algorithm of Li et al. (2008), as in
+//! trackintel.
+
 use rayon::prelude::*;
 
-use crate::utils::haversine::haversine_km;
-use crate::utils::helpers::median_slice_in_place;
+use crate::utils::haversine::{haversine_km, speed_kmh};
+use crate::utils::helpers::{is_valid_point, median_slice_in_place, user_range};
 
+/// `(lats, lngs, entry_times_s, leaving_times_s, user_range_idx)`, one entry per stop.
 pub type StayLocationsBatchResult = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<usize>);
 
+/// A period spent within a small area.
 pub struct Stop {
+    /// Median latitude of the stay.
     pub lat: f64,
+    /// Median longitude of the stay.
     pub lng: f64,
     pub entry_time_s: f64,
     pub leaving_time_s: f64,
 }
 
+/// `a[i] - b[i] > c` for every `i`.
+///
+/// # Panics
+///
+/// If the slices differ in length.
 pub fn sub_cmp_std(a: &[f64], b: &[f64], c: f64) -> Vec<bool> {
     assert_eq!(a.len(), b.len(), "Input slices must have the same length");
 
@@ -21,18 +33,9 @@ pub fn sub_cmp_std(a: &[f64], b: &[f64], c: f64) -> Vec<bool> {
         .collect()
 }
 
-/// Drops rows that are exact duplicates (same lat, lng, and time) of the row
-/// immediately before them, mirroring trackintel's `exclude_duplicate_pfs=True`
-/// default. Assumes rows are already sorted by time within a user; duplicate
-/// timestamps put duplicate rows adjacent, so a consecutive check is enough.
+/// Drops rows identical to the row before them, as trackintel's `exclude_duplicate_pfs` does.
 ///
-/// Three flat elementwise-equality passes (same shape as `sub_cmp_std`)
-/// rather than one branchy fused loop or a "skip entirely if nothing to
-/// remove" prescan: measured head-to-head on full-scale GeoLife, both
-/// alternatives were *slower* than this, because duplicate positionfixes are
-/// common enough per user in real GPS logs that a prescan rarely gets to
-/// skip anything, and a fused per-element branch defeats autovectorization
-/// that these flat compares get for free.
+/// The three flat comparisons vectorize; fusing them into one loop measured slower.
 fn dedup_consecutive(lats: &[f64], lngs: &[f64], times: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let n = lats.len();
     if n <= 1 {
@@ -68,10 +71,15 @@ fn dedup_consecutive(lats: &[f64], lngs: &[f64], times: &[f64]) -> (Vec<f64>, Ve
     (out_lat, out_lng, out_t)
 }
 
-/// Sliding-window stop detection (Li et al. 2008 / trackintel's algorithm)
-/// over already-deduplicated, chronologically-sorted rows for one user.
-/// Callers are responsible for deduplication -- both `detect_stops_for_user`
-/// and `detect_stops_for_user_indexed` call `dedup_consecutive` before this.
+/// Detects the stops of one user's time-ordered, de-duplicated rows.
+///
+/// 1. Hold an anchor point, at first the first row. A gap longer than `no_data_for_minutes`
+///    restarts from the row after the gap.
+/// 2. When a point is `stop_radius_km` or more from the anchor, the rows since the anchor are a
+///    stop if at least `minutes_for_a_stop` passed. The point becomes the new anchor.
+/// 3. If `min_speed_kmh` is finite, trim fast points off the end of the stop. "Speed" here is
+///    the distance from the anchor over the time since it.
+/// 4. With `include_last`, the final row closes a stop whatever its distance and duration.
 #[allow(clippy::too_many_arguments)]
 fn detect_stops_for_user_core(
     lats: &[f64],
@@ -99,10 +107,10 @@ fn detect_stops_for_user_core(
     let mut scratch_lon: Vec<f64> = Vec::new();
     let mut speeds_kmh: Vec<f64> = Vec::new();
 
-    let minutes_for_a_stop = minutes_for_a_stop * 60.0; // convert to seconds
-    let no_data_for_minutes = no_data_for_minutes * 60.0; // convert to seconds
+    let min_stop_s = minutes_for_a_stop * 60.0;
+    let max_gap_s = no_data_for_minutes * 60.0;
 
-    let time_gap_mask = sub_cmp_std(&times[1..], &times[..n - 1], no_data_for_minutes);
+    let time_gap_mask = sub_cmp_std(&times[1..], &times[..n - 1], max_gap_s);
 
     let lendata = n - 1;
 
@@ -120,21 +128,17 @@ fn detect_stops_for_user_core(
             continue;
         }
 
-        let dt_min = t - t_0;
+        let dt_s = t - t_0;
         let dr = haversine_km(lat_0, lon_0, lat, lon);
 
-        let speed = if dt_min > 0.0 {
-            dr / dt_min * 3600.0
-        } else {
-            0.0
-        };
+        let speed = speed_kmh(dr, dt_s);
         speeds_kmh.push(speed);
 
         let is_last = i == lendata - 1;
         let force_close = include_last && is_last;
 
         if dr >= stop_radius_km || force_close {
-            if dt_min >= minutes_for_a_stop || force_close {
+            if dt_s >= min_stop_s || force_close {
                 let mut final_t = t;
                 let mut lat_end = i + 1 - segment_start;
 
@@ -150,8 +154,7 @@ fn detect_stops_for_user_core(
                     }
                 }
 
-                let dur_min = final_t - t_0;
-                if lat_end > 0 && dur_min >= minutes_for_a_stop {
+                if lat_end > 0 && final_t - t_0 >= min_stop_s {
                     scratch_lat.clear();
                     scratch_lon.clear();
                     scratch_lat.extend_from_slice(&lats[segment_start..segment_start + lat_end]);
@@ -178,6 +181,8 @@ fn detect_stops_for_user_core(
     stops
 }
 
+/// De-duplicates one user's time-ordered rows and detects their stops; see
+/// [`detect_stay_locations_batch_impl`] for the parameters.
 #[allow(clippy::too_many_arguments)]
 pub fn detect_stops_for_user(
     lats: &[f64],
@@ -202,6 +207,7 @@ pub fn detect_stops_for_user(
     )
 }
 
+/// [`detect_stops_for_user`] through `user_indices`, skipping invalid rows.
 #[allow(clippy::too_many_arguments)]
 fn detect_stops_for_user_indexed(
     lats: &[f64],
@@ -215,22 +221,12 @@ fn detect_stops_for_user_indexed(
     min_speed_kmh: f64,
     include_last: bool,
 ) -> Vec<Stop> {
-    // Fuses the valid-row filter and the gather-by-index copy into one pass
-    // (the previous shape was filter -> Vec<usize>, then 3 separate maps off
-    // that index vec: 4 passes/allocations for what's really one job).
-    // Dedup is a separate, deliberately non-fused bulk pass -- see
-    // `dedup_consecutive`'s docs for why fusing it in here as a per-element
-    // "compare to the last kept row" check measured slower, not faster.
     let mut lats_u: Vec<f64> = Vec::with_capacity(user_indices.len());
     let mut lngs_u: Vec<f64> = Vec::with_capacity(user_indices.len());
     let mut times_u: Vec<f64> = Vec::with_capacity(user_indices.len());
 
     for &idx in user_indices {
-        let valid = valid_rows.is_none_or(|v| v[idx])
-            && lats[idx].is_finite()
-            && lngs[idx].is_finite()
-            && times[idx].is_finite();
-        if valid {
+        if is_valid_point(lats, lngs, valid_rows, idx) && times[idx].is_finite() {
             lats_u.push(lats[idx]);
             lngs_u.push(lngs[idx]);
             times_u.push(times[idx]);
@@ -251,6 +247,12 @@ fn detect_stops_for_user_indexed(
     )
 }
 
+/// Stops of every user, given as `(start, end)` ranges of time-ordered rows.
+///
+/// `stop_radius_km` is the size of a stop, `minutes_for_a_stop` its minimum duration,
+/// `no_data_for_minutes` the longest gap allowed inside it, and `min_speed_kmh` the speed above
+/// which its last points are trimmed (infinite: no trimming). `include_last` keeps a stop still
+/// open at the end of the data.
 #[allow(clippy::too_many_arguments)]
 pub fn detect_stay_locations_batch_impl(
     latitudes: &[f64],
@@ -282,6 +284,7 @@ pub fn detect_stay_locations_batch_impl(
     flatten_stops(per_user_stops)
 }
 
+/// [`detect_stay_locations_batch_impl`] for indexed input, skipping invalid rows.
 #[allow(clippy::too_many_arguments)]
 pub fn detect_stay_locations_batch_indexed_impl(
     latitudes: &[f64],
@@ -299,13 +302,11 @@ pub fn detect_stay_locations_batch_indexed_impl(
     let per_user_stops: Vec<Vec<Stop>> = (0..ends.len())
         .into_par_iter()
         .map(|i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
             detect_stops_for_user_indexed(
                 latitudes,
                 longitudes,
                 timestamps_s,
-                &sorted_indices[start..end],
+                &sorted_indices[user_range(ends, i)],
                 valid_rows,
                 stop_radius_km,
                 minutes_for_a_stop,
@@ -319,7 +320,8 @@ pub fn detect_stay_locations_batch_indexed_impl(
     flatten_stops(per_user_stops)
 }
 
-fn flatten_stops(per_user_stops: Vec<Vec<Stop>>) -> StayLocationsBatchResult {
+/// Turns the stops of each user into columns.
+pub(super) fn flatten_stops(per_user_stops: Vec<Vec<Stop>>) -> StayLocationsBatchResult {
     let n_stops: usize = per_user_stops.iter().map(|s| s.len()).sum();
     let mut out_lats = Vec::with_capacity(n_stops);
     let mut out_lngs = Vec::with_capacity(n_stops);

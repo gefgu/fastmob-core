@@ -1,19 +1,12 @@
-//! Fused H3-cell pairing and Origin-Destination edge counting.
-//!
-//! `trajectory_to_od` used to pair each user's consecutive H3 cells in Python/NumPy,
-//! materialize the full (non-deduplicated) origin/destination arrays, then hand them to
-//! a separate Narwhals `group_by` for counting. This does the pairing and the counting
-//! in one pass over data already sorted and grouped by user, following the same sparse
-//! `FxHashMap` pattern already used by `measures::evaluation::cpc::sparse_edge_counts`
-//! and `measures::individual::location_frequency`.
+//! Origin-destination counts from the consecutive H3 cells of each user.
 
 use rustc_hash::FxHashMap;
 
+/// `(origins, destinations, counts)`, sorted by origin then destination.
 pub type OdEdgeCounts = (Vec<u64>, Vec<u64>, Vec<u64>);
 
-/// `ends` are cumulative per-user end offsets into `cells`, matching the contract of
-/// `_build_presorted_user_ends`: `cells` is already sorted/grouped by user, and each
-/// user's own consecutive-cell pairs never cross into another user's range.
+/// Counts the moves between consecutive cells. `cells` is grouped by user and in time order, and
+/// `ends` are the cumulative end offsets of the users.
 pub fn od_edge_counts_impl(cells: &[u64], ends: &[usize], drop_self_loops: bool) -> OdEdgeCounts {
     let mut counts: FxHashMap<(u64, u64), u64> = FxHashMap::default();
     let mut start = 0usize;

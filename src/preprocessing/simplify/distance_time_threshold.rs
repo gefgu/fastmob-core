@@ -1,17 +1,11 @@
-//! Small greedy simplification family: MinDistance, MinTimeDelta, and
-//! MaxDistance. All three are single-pass, streaming algorithms (no
-//! recursion, no lookahead beyond a small buffer), ported from MovingPandas'
-//! `MinDistanceGeneralizer`, `MinTimeDeltaGeneralizer`, and
-//! `MaxDistanceGeneralizer`.
+//! The single-pass simplifications MinDistance, MinTimeDelta and MaxDistance, after
+//! MovingPandas' generalizers.
 
 use crate::utils::haversine::{
     haversine_km, point_to_segment_distance_km, project_local_planar_km,
 };
 
-/// Return the 0-based local indices retained by MinDistance simplification:
-/// the first point, then every subsequent point whose haversine distance
-/// from the previously *kept* point is at least `min_distance_km`, plus the
-/// last point (always kept, matching MovingPandas' `MinDistanceGeneralizer`).
+/// Keeps each point at least `min_distance_km` from the previous kept one, and the last point.
 pub fn min_distance_indices(lats: &[f64], lngs: &[f64], min_distance_km: f64) -> Vec<usize> {
     let n = lats.len();
     if n == 0 {
@@ -35,11 +29,7 @@ pub fn min_distance_indices(lats: &[f64], lngs: &[f64], min_distance_km: f64) ->
     keep
 }
 
-/// Return the 0-based local indices retained by MinTimeDelta simplification:
-/// the first point, then every subsequent point whose timestamp is at least
-/// `min_time_delta_s` seconds after the previously *kept* point's timestamp,
-/// plus the last point (always kept, matching MovingPandas'
-/// `MinTimeDeltaGeneralizer`).
+/// Keeps each point at least `min_time_delta_s` after the previous kept one, and the last point.
 pub fn min_time_delta_indices(times: &[f64], min_time_delta_s: f64) -> Vec<usize> {
     let n = times.len();
     if n == 0 {
@@ -63,17 +53,11 @@ pub fn min_time_delta_indices(times: &[f64], min_time_delta_s: f64) -> Vec<usize
     keep
 }
 
-/// Return the 0-based local indices retained by MaxDistance simplification,
-/// a single-pass streaming approximation of Douglas-Peucker ported from
-/// MovingPandas' `MaxDistanceGeneralizer`.
+/// A streaming approximation of Douglas-Peucker.
 ///
-/// Maintains a running anchor point and a buffer of skipped points since
-/// that anchor. For each new point, forms the candidate replacement segment
-/// `anchor -> point` and checks whether any buffered point deviates more
-/// than `max_distance_km` from it (using [`point_to_segment_distance_km`]
-/// over locally-projected planar coordinates); if so, the point *before*
-/// the current one is marked as a kept vertex, the anchor moves to the
-/// current point, and the buffer is cleared. The last point is always kept.
+/// Points since the anchor are buffered. When one of them is farther than `max_distance_km` from
+/// the segment `anchor -> current point`, the point before the current one is kept, and the anchor
+/// moves to the current point. The first and last points are always kept.
 pub fn max_distance_indices(lats: &[f64], lngs: &[f64], max_distance_km: f64) -> Vec<usize> {
     let n = lats.len();
     if n == 0 {

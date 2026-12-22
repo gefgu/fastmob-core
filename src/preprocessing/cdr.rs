@@ -1,11 +1,18 @@
+//! Turning call detail records (CDR) into stays and trips.
+
 use rayon::prelude::*;
 
 use crate::utils::haversine::haversine_km;
 use crate::utils::helpers::validate_ranges;
 
+/// One entry per stay: `(start_rows, end_rows, end_timestamps_s, has_end_timestamp)`, rows
+/// being half-open.
 pub type VisitationBatchResult = (Vec<usize>, Vec<usize>, Vec<f64>, Vec<bool>);
+/// `(origin_stays, destination_stays)`.
 pub type TripBatchResult = (Vec<usize>, Vec<usize>);
 
+/// Estimated travel time in minutes of each origin-destination pair: the straight-line distance
+/// times `circuity` (detour factor) at `avg_speed_kmh`.
 pub fn cdr_approx_travel_minutes_impl(
     origin_lats: &[f64],
     origin_lons: &[f64],
@@ -43,6 +50,10 @@ pub fn cdr_approx_travel_minutes_impl(
     Ok(travel_minutes)
 }
 
+/// Merges each user's consecutive records at the same venue into stays.
+///
+/// A stay ends halfway between its last record and the next stay's first one. A user's last stay
+/// has no end.
 pub fn cdr_visitation_stays_impl(
     venue_codes: &[i64],
     timestamps_s: &[f64],
@@ -94,6 +105,8 @@ pub fn cdr_visitation_stays_impl(
     Ok((stay_starts, stay_ends, end_timestamps_s, has_end_timestamp))
 }
 
+/// A trip from every stay with a departure time to the user's next stay. `ranges` are the stays
+/// of each user.
 pub fn cdr_trip_indices_impl(
     has_departure_timestamp: &[bool],
     ranges: &[(usize, usize)],
