@@ -1,12 +1,17 @@
-//! The universal visitation law: aggregating raw staypoints into per-user,
-//! per-cell `(r, f)` observations, binning those into `(rf, rho)` pairs, and
-//! fitting `rho(r, f) = mu * (rf)^-eta`.
+//! The universal visitation law (Schläpfer et al., 2021): the density of visitors of a place
+//! follows `rho(r, f) = mu * (rf)^-eta`, `r` being the distance from home and `f` the visit
+//! frequency.
+//!
+//! 1. [`aggregate_visitation_cells_impl`]: staypoints to one `f` per user and cell.
+//! 2. [`bin_visitation_law_impl`]: those rows to `(rf, rho)` points.
+//! 3. [`fit_visitation_law_impl`]: fit `mu` and `eta`.
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 type VisitationCellAggregate = (Vec<u32>, Vec<u64>, Vec<u64>, Vec<f64>, Vec<f64>, Vec<f64>);
 
+/// Running totals of one `(user, cell)` pair.
 struct CellAccumulator {
     count: u64,
     days: FxHashSet<i64>,
@@ -14,15 +19,11 @@ struct CellAccumulator {
     lng: f64,
 }
 
-/// Aggregate raw per-row staypoints into one row per `(user, h3 cell)` pair.
+/// One row per `(user, H3 cell)` pair, sorted by pair.
 ///
-/// Returns `(user_codes, h3_cells, n_staypoints, f, loc_lat, loc_lng)`, sorted
-/// by `(user_code, h3_cell)` so the result does not depend on hash iteration
-/// order. `f` is the count of distinct values in `days` (typically calendar-day
-/// buckets) seen at that `(user, cell)` pair. `loc_lat`/`loc_lng` are the
-/// coordinates of the first row observed for that pair, matching the
-/// Narwhals `.first()` aggregation this replaces. Rows with a non-finite
-/// latitude or longitude are skipped.
+/// Returns `(user_codes, h3_cells, n_staypoints, f, loc_lat, loc_lng)`: `f` is the number of
+/// distinct `days` with a visit, and the coordinates are those of the pair's first row. Rows with
+/// non-finite coordinates are skipped.
 pub fn aggregate_visitation_cells_impl(
     user_codes: &[u32],
     h3_cells: &[u64],
@@ -93,15 +94,11 @@ pub fn aggregate_visitation_cells_impl(
     Ok((out_user, out_cell, out_count, out_f, out_lat, out_lng))
 }
 
-/// Aggregate visitation-law rows into logarithmically binned `(rf, rho)` pairs.
+/// `(rf, rho)` points in `n_bins` logarithmic bins of `rf`.
 ///
-/// Each `(location, radial bin, frequency)` triple contributes one density
-/// observation: the number of *distinct* users seen there, divided by the area
-/// of the annulus at that radius. Those observations are then averaged into
-/// `n_bins` logarithmic bins of `rf`.
-///
-/// Rows with non-positive or non-finite `r_km`/`f` are skipped, matching the
-/// Python implementation.
+/// For each `(location, radial bin, frequency)`, `rho` is the number of distinct users divided by
+/// the area of the ring at that radius; `rho` is then averaged per bin. Rows with a non-positive
+/// or non-finite `r_km` or `f` are skipped.
 pub fn bin_visitation_law_impl(
     user_codes: &[u32],
     location_codes: &[u32],
@@ -141,8 +138,7 @@ pub fn bin_visitation_law_impl(
             .insert(user_codes[index]);
     }
 
-    // Sort before aggregating so the result does not depend on hash iteration
-    // order: bin means are floating-point sums, whose last bits otherwise vary.
+    // Sorted below: floating-point sums must not depend on hash order.
     let mut observations: Vec<(f64, f64)> = groups
         .iter()
         .filter_map(|((_, r_bits, f_bits), users)| {
@@ -206,16 +202,10 @@ pub fn bin_visitation_law_impl(
     Ok((rf_out, rho_out))
 }
 
-/// Fit `rho(r, f) = mu * (rf)^-eta` by ordinary least squares in log-log space.
+/// Fits `rho = mu * (rf)^-eta` by least squares in log-log space, optionally only for `rf` in
+/// `[min_rf, max_rf]`.
 ///
-/// Returns `(eta, mu, r2)`, with `r2` measured in log-log space. `min_rf` and
-/// `max_rf` optionally restrict the inclusive fitting range.
-///
-/// This uses the closed-form normal equations; the Python implementation calls
-/// `np.polyfit`, which solves the same least-squares problem by a different
-/// route. The two agree to roughly 1e-15 relative rather than bit-for-bit -- on
-/// an exact power law this returns `mu = 5.0` where `np.polyfit` returns
-/// `4.999999999999998`.
+/// Returns `(eta, mu, r2)`, `r2` being measured in log-log space.
 pub fn fit_visitation_law_impl(
     rf_values: &[f64],
     rho_values: &[f64],

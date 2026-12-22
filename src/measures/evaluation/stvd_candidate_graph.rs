@@ -1,15 +1,8 @@
-//! H3-grid-based sparse candidate graph for `stvd_emd`'s Sinkhorn solver.
+//! Which pairs of points the sparse Sinkhorn solver considers.
 //!
-//! The dense path evaluates every `(i, j)` pair between two distributions.
-//! At `reg=0.01` and cost values in metres, `exp(-cost/reg)` underflows to
-//! *exactly* `0.0` in float32 for all but a point's closest few matches (see
-//! `stvd_emd.rs`'s module docs), so the dense
-//! computation is already discarding almost all of that work -- it just does
-//! so by brute force. This module builds a much smaller candidate graph
-//! instead: for each point, only pairs with plausibly-nearby points (found
-//! via H3 grid-disk search) become graph edges, bounding both memory and the
-//! sparse Sinkhorn solver's (`stvd_sparse_sinkhorn.rs`) per-iteration work to
-//! `O((n+m) * avg_candidates_per_point)` instead of `O(n*m)`.
+//! With costs in metres and a small `reg`, `exp(-cost / reg)` is exactly zero in `f32` for all
+//! but each point's closest matches. So instead of all `n * m` pairs, only pairs close on the H3
+//! grid are kept, bounding memory and time per iteration by the number of candidates.
 
 use h3o::{CellIndex, LatLng, Resolution};
 use rayon::prelude::*;
@@ -19,36 +12,20 @@ use crate::utils::haversine::haversine_km;
 
 use super::stvd_emd::pair_cost_m;
 
-/// Candidate-search knobs. Defaults are a starting point for empirical
-/// tuning, not a final answer.
+/// Settings of the candidate search.
 #[derive(Clone, Copy, Debug)]
 pub struct CandidateGraphConfig {
-    /// Internal H3 index resolution used purely for neighbor search --
-    /// independent of whatever resolution (if any) produced the caller's
-    /// `location_id`s, since this kernel only ever sees raw lat/lng.
+    /// H3 resolution used to find neighbours.
     pub resolution: Resolution,
-    /// Ring radius searched around each point's home cell.
+    /// Grid radius searched first around each point's cell.
     pub k_ring: u32,
-    /// Hard cap for escalating `k_ring`, before falling back to a
-    /// brute-force nearest-cell lookup for points that still found nothing.
+    /// Largest radius; beyond it a point with no candidate takes the nearest occupied cell.
     pub k_ring_max: u32,
-    /// Minimum candidates to gather before stopping escalation. Stopping at
-    /// the *first* nonempty ring (this field's earlier, simpler design) was
-    /// measured to diverge sharply from the dense reference on sparse point
-    /// distributions -- Sinkhorn's soft assignment genuinely spreads mass
-    /// over several nearby candidates, not just whichever ring happened to
-    /// contain the first match, so a small floor is needed even though the
-    /// ring already found *something*.
+    /// The radius is doubled until this many candidates are found. Stopping at the first
+    /// non-empty ring was measured to differ a lot from the dense result on sparse data.
     pub k_min: usize,
-    /// Maximum candidates kept per point, after sorting by cost. The ring
-    /// search only filters by *space*; a real `build_stvd`-shaped input can
-    /// have many time-bin rows per location (up to 144) and several
-    /// locations per H3 cell, so an unbounded spatial match can pull in
-    /// hundreds of temporally-irrelevant rows (e.g. 3am matched against
-    /// 3pm) before cost-based filtering ever gets a say. Keeping only the
-    /// cheapest `max_candidates` bounds memory/compute directly, and drops
-    /// exactly the rows that would already contribute ~0 to the dense
-    /// computation's Gibbs kernel at typical `reg`.
+    /// Cheapest candidates kept per point. Needed because the search is spatial only, so a busy
+    /// cell brings in every time of day.
     pub max_candidates: usize,
 }
 
@@ -64,33 +41,26 @@ impl Default for CandidateGraphConfig {
     }
 }
 
-/// A directed bipartite candidate graph over `0..n` (distribution A) and
-/// `0..m` (distribution B), stored as two CSR views of the same edge set so
-/// the sparse Sinkhorn solver can iterate a row's (or column's) candidates
-/// without touching the other `n*m - |edges|` pairs.
+/// The candidate edges between the `n` points of A and the `m` of B, indexed from both sides.
 pub struct CandidateGraph {
-    /// `offsets_a[i]..offsets_a[i+1]` indexes into `edges_a` for point `i`'s
-    /// candidates on the B side, as `(b_index, cost_m)`.
+    /// Point `i` of A has edges `edges_a[offsets_a[i]..offsets_a[i + 1]]`.
     pub offsets_a: Vec<u32>,
+    /// `(b_index, cost_m)`.
     pub edges_a: Vec<(u32, f32)>,
-    /// `offsets_b[j]..offsets_b[j+1]` indexes into `edges_b` for point `j`'s
-    /// candidates on the A side, as `(a_index, cost_m)`.
+    /// Same as `offsets_a`, for the points of B.
     pub offsets_b: Vec<u32>,
+    /// `(a_index, cost_m)`.
     pub edges_b: Vec<(u32, f32)>,
 }
 
 impl CandidateGraph {
+    /// Number of distinct `(i, j)` pairs.
     pub fn edge_count(&self) -> usize {
         self.edges_a.len()
     }
 }
 
-/// Bucket each point of one distribution by its H3 cell. Points whose
-/// coordinates don't form a valid `LatLng` (should not occur -- callers
-/// validate finiteness upstream -- but handled defensively) are simply
-/// omitted from the bucket map; they still get candidates via the
-/// guaranteed-connectivity fallback in `nearby_candidates`, which works from
-/// raw lat/lng rather than the bucket map.
+/// The point indices in each H3 cell. Points with invalid coordinates are left out.
 fn bucket_by_cell(lats: &[f64], lngs: &[f64], resolution: Resolution) -> FxHashMap<u64, Vec<u32>> {
     let mut buckets: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
     for (idx, (&lat, &lng)) in lats.iter().zip(lngs).enumerate() {
@@ -102,10 +72,7 @@ fn bucket_by_cell(lats: &[f64], lngs: &[f64], resolution: Resolution) -> FxHashM
     buckets
 }
 
-/// Haversine distance (km) from a raw point to an H3 cell's center, used
-/// only by the fallback path to rank distinct far-side cells. `f64::INFINITY`
-/// for a malformed cell index keeps the fallback's `min_by` total and simply
-/// deprioritizes that cell rather than panicking.
+/// Distance in km from a point to a cell's centre; infinite for an invalid cell.
 fn cell_center_distance_km(lat: f64, lng: f64, cell: u64) -> f64 {
     match CellIndex::try_from(cell) {
         Ok(cell) => {
@@ -116,13 +83,12 @@ fn cell_center_distance_km(lat: f64, lng: f64, cell: u64) -> f64 {
     }
 }
 
-/// Find `other`-side candidates for one point of `this` side: escalating
-/// H3 ring search first, falling back to the single nearest distinct
-/// far-side cell if the search still finds nothing by `k_ring_max` -- so
-/// every point gets at least one candidate (see module docs: a point that
-/// nobody nearby "prefers" can still be required to receive mass by its own
-/// marginal constraint, so it must never end up with an empty candidate
-/// set).
+/// Candidates on the other side for one point, as `(index, cost_m)`.
+///
+/// 1. Search H3 rings, doubling the radius until `k_min` points are found.
+/// 2. If there is still nothing, take the nearest occupied cell, so no point is left without
+///    candidates: it still has mass to send or receive.
+/// 3. Keep the `max_candidates` cheapest.
 #[allow(clippy::too_many_arguments)]
 fn nearby_candidates(
     home_lat: f64,
@@ -191,10 +157,7 @@ fn nearby_candidates(
     found
 }
 
-/// Build `offsets`/`edges` (grouped by `group_of`) from an edge list already
-/// sorted by `(group_of, other)`. Mirrors `mean_area_volume_impl`'s
-/// sort-then-linear-scan style in `../collective/stvd.rs`: cheap because the
-/// input is already sorted, so grouping is one pass with no hashing.
+/// `(offsets, edges)` from edges already sorted by group.
 fn build_csr(
     sorted_edges: &[(u32, u32, f32)],
     group_count: usize,
@@ -215,16 +178,10 @@ fn build_csr(
     (offsets, values)
 }
 
-/// Build the bidirectional candidate graph between distribution A (`n`
-/// points) and distribution B (`m` points).
+/// Builds the candidate graph between A and B; `r` is the radius of the time circle.
 ///
-/// Searches both directions (every A point for nearby B points, and every B
-/// point for nearby A points) and unions the results: a B point that no
-/// nearby A point happens to prefer can still be required to receive mass
-/// by its own marginal constraint, so a one-directional search could
-/// silently strand it. Edges found from both directions are deduplicated
-/// (they compute the identical cost, since `pair_cost_m` is a pure function
-/// of the same six inputs regardless of search direction).
+/// The search runs from both sides and the results are merged: a point of B that is nobody's
+/// near neighbour must still receive its mass.
 #[allow(clippy::too_many_arguments)]
 pub fn build_candidate_graph(
     lats_a: &[f64],
@@ -290,10 +247,7 @@ pub fn build_candidate_graph(
     let mut all_edges = edges_from_a;
     all_edges.extend(edges_from_b);
 
-    // Dedup by (i, j): edges discovered from both directions collapse into
-    // one (same cost either way -- pair_cost_m is deterministic in its
-    // inputs). Sorted-then-adjacent-scan, same pattern as
-    // mean_area_volume_impl's presence-entry dedup.
+    // An edge found from both sides has the same cost, so keep one.
     all_edges.par_sort_unstable_by_key(|&(i, j, _)| (i, j));
     all_edges.dedup_by_key(|&mut (i, j, _)| (i, j));
 

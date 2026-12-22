@@ -1,25 +1,19 @@
 //! Truncated power-law fitting: `y = c * (x + r0)^-beta * exp(-x / kappa)`.
 //!
-//! Fits the log-density of a log-spaced histogram by a deterministic
-//! coarse-to-fine grid search over `(r0, beta, kappa)`, solving the optimal `c`
-//! in closed form in log space for every candidate. The search is
-//! parallelized across `r0` candidates with rayon.
-//!
-//! This is fastmob's sole production estimator for
-//! `fit_values_to_truncated_powerlaw` -- it replaced an earlier scipy
-//! `curve_fit`-based path. It is a grid search, not a gradient-based
-//! nonlinear least squares solver, so treat it as an approximate method with
-//! its own error profile rather than something that should converge on
-//! scipy's answer to the last bit.
+//! The log-density of a log-spaced histogram is fitted by a coarse-to-fine grid search over
+//! `(r0, beta, kappa)`, solving for `c` exactly for every candidate. A grid search is
+//! approximate: do not expect it to match a least-squares solver such as SciPy's `curve_fit`.
 
 use rayon::prelude::*;
 
-/// Fitted parameters `[c, r0, beta, kappa]` plus the histogram that produced
-/// them: geometric bin centres and their densities.
+/// A fit and the histogram it was fitted to.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TruncatedPowerlawFit {
+    /// `[c, r0, beta, kappa]`.
     pub parameters: [f64; 4],
+    /// Geometric bin centres.
     pub x: Vec<f64>,
+    /// Density of each bin.
     pub y: Vec<f64>,
 }
 
@@ -77,6 +71,7 @@ pub fn log_density_histogram(
     Ok((x, y))
 }
 
+/// `n` values from `low` to `high`, evenly spaced in log.
 fn geometric_grid(low: f64, high: f64, n: usize) -> Vec<f64> {
     let (log_low, log_high) = (low.ln(), high.ln());
     (0..n)
@@ -84,17 +79,15 @@ fn geometric_grid(low: f64, high: f64, n: usize) -> Vec<f64> {
         .collect()
 }
 
+/// `n` evenly spaced values from `low` to `high`.
 fn linear_grid(low: f64, high: f64, n: usize) -> Vec<f64> {
     (0..n)
         .map(|index| low + (high - low) * index as f64 / (n - 1).max(1) as f64)
         .collect()
 }
 
-/// Best `(sse, c, r0, beta, kappa)` over the cartesian product of the grids.
-///
-/// Parallelized across `r0` candidates: each rayon task owns its slice of the
-/// `beta`/`kappa` cartesian product sequentially, then the per-`r0` bests are
-/// reduced to a single global best by minimum `sse`.
+/// The `(sse, c, r0, beta, kappa)` with the smallest squared error over all grid combinations,
+/// in parallel over `r0`.
 fn search(
     x: &[f64],
     log_y: &[f64],
@@ -135,7 +128,11 @@ fn search(
         .reduce(|| default_best, |a, b| if a.0 <= b.0 { a } else { b })
 }
 
-/// Fit a truncated power-law to positive values via a coarse-to-fine grid.
+/// Fits a truncated power law to the positive finite `values`.
+///
+/// 1. Build the log-density histogram.
+/// 2. Search a coarse grid.
+/// 3. Search a finer grid around the best point.
 pub fn fit_truncated_powerlaw_grid(
     values: &[f64],
     n_bins: usize,

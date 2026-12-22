@@ -1,13 +1,13 @@
-//! Histogram of distinct locations visited by each user on each calendar day.
+//! Histogram of distinct locations visited by each user on each calendar day, the data behind a
+//! log-normal fit.
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-/// Return sorted `(daily_distinct_location_count, frequency)` pairs.
+/// `(distinct_location_counts, frequencies)`, sorted by count: how many user-days visited each
+/// number of distinct locations.
 ///
-/// `valid` excludes rows with a null user, location, or timestamp. `days`
-/// contains local calendar-day buckets, computed at the Arrow boundary after
-/// timezone metadata has been stripped.
+/// `days` are local calendar days; rows with `valid[i] == false` are ignored.
 pub fn daily_unique_location_histogram_impl(
     user_codes: &[u32],
     location_codes: &[u32],

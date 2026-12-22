@@ -1,17 +1,28 @@
+//! Earth mover's distance between two spatio-temporal volume distributions (STVD): the cost, in
+//! metres, of moving one weighted set of `(lat, lng, time)` points onto the other.
+//!
+//! It is solved with entropy-regularised optimal transport (Sinkhorn) over a sparse graph of
+//! nearby pairs ([`super::stvd_candidate_graph`], [`super::stvd_sparse_sinkhorn`]).
+//!
+//! Time is cyclic (e.g. minutes with `cyclical_period = 1440`): times lie on a circle of
+//! circumference `alpha * cyclical_period` metres, so `alpha` is the metres one time unit is
+//! worth.
+
 use crate::utils::haversine::haversine_km;
 use std::f64::consts::PI;
 
 use super::stvd_candidate_graph::CandidateGraphConfig;
 use super::stvd_sparse_sinkhorn::sparse_stvd_emd_impl;
 
-/// Sinkhorn solver knobs. The `wass` crate this module used to delegate to
-/// hardcoded `reg=0.01, max_iter=200` with no convergence check; this
-/// exposes those as real parameters instead, matching the defaults exactly
-/// for callers that don't override them.
+/// Sinkhorn solver settings.
 #[derive(Clone, Copy, Debug)]
 pub struct SinkhornConfig {
+    /// Entropic regularisation; smaller is closer to the exact distance.
     pub reg: f64,
+    /// Iteration limit.
     pub max_iter: usize,
+    /// If set, stop once the marginal error is below this, and fail if it never is. Otherwise
+    /// run exactly `max_iter` iterations.
     pub tol: Option<f64>,
 }
 
@@ -25,27 +36,21 @@ impl Default for SinkhornConfig {
     }
 }
 
-/// Shortest angular distance between two angles (radians), independent of winding direction.
+/// Smallest angle in radians between two angles.
 fn angular_diff(theta1: f64, theta2: f64) -> f64 {
     let diff = (theta1 - theta2).abs() % (2.0 * PI);
     diff.min(2.0 * PI - diff)
 }
 
-/// Cyclical-time chordal distance (metres) between two timestamps, matching the
-/// `r * (cos theta, sin theta)` embedding this module used before switching to an explicit
-/// cost matrix: two points on a circle of radius `r` separated by angle `d_theta` are
-/// `2 * r * sin(d_theta / 2)` apart in a straight line.
+/// Straight-line distance in metres between two times on the circle of radius `r`.
 fn temporal_chord_m(t1: f64, t2: f64, cyclical_period: f64, r: f64) -> f64 {
     let theta1 = 2.0 * PI * (t1.rem_euclid(cyclical_period) / cyclical_period);
     let theta2 = 2.0 * PI * (t2.rem_euclid(cyclical_period) / cyclical_period);
     2.0 * r * (angular_diff(theta1, theta2) / 2.0).sin()
 }
 
-/// Cost (metres) between one point of distribution A and one of distribution
-/// B: a Euclidean combination of great-circle spatial distance and cyclical-
-/// time chordal distance. Shared by the dense complete-bipartite-graph path
-/// (below) and the H3 candidate-graph path (`stvd_candidate_graph.rs`) so
-/// the two can never numerically drift apart.
+/// Cost in metres of moving mass between two points: the hypotenuse of their spatial and
+/// temporal distances.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pair_cost_m(
     lat_a: f64,
@@ -62,6 +67,10 @@ pub(crate) fn pair_cost_m(
     (spatial_m.powi(2) + temporal_m.powi(2)).sqrt() as f32
 }
 
+/// STVD earth mover's distance in metres between distributions A and B (see the module docs).
+///
+/// Each side is given as parallel columns: latitude, longitude, time and weight. Weights are
+/// normalised to sum to 1.
 #[allow(clippy::too_many_arguments)]
 pub fn stvd_emd_impl(
     lats_a: &[f64],
@@ -146,14 +155,8 @@ pub fn stvd_emd_impl(
     )
 }
 
-/// The dense complete-bipartite-graph, `wass`-backed Sinkhorn this crate
-/// used to run in production before the H3 candidate-graph sparse rewrite
-/// (`stvd_candidate_graph.rs` / `stvd_sparse_sinkhorn.rs`). Kept **only** as
-/// a differential-testing reference -- `wass` is a `[dev-dependencies]`-only
-/// crate now, not linked into release builds at all. Callers are expected
-/// to have already run `stvd_emd_impl`'s validation; this assumes valid
-/// input and skips it, and (being test-only, always called at small scale)
-/// has no memory guard.
+/// Sinkhorn over every pair, using the `wass` crate (a dev-dependency): the reference the sparse
+/// solver is tested against. Does not validate its input.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dense_reference_impl(
@@ -325,13 +328,8 @@ mod tests {
 
     #[test]
     fn large_input_completes_via_sparse_path() {
-        // n*m = 576M would be ~4.6GB as a dense f32 cost matrix (plus
-        // wass's internal coupling-matrix doubling) -- large enough that
-        // this would have OOM'd the old dense-by-default path outright.
-        // Points are spread across a city-sized bounding box (not all
-        // colocated) so the candidate graph actually stays sparse; see
-        // stvd_sparse_sinkhorn.rs's capstone test for real-world-shaped
-        // scale (126,892 x 78,918 rows, 1,808 distinct locations).
+        // A dense cost matrix would need over 4 GB. Points are spread over a city so that the
+        // candidate graph stays sparse.
         let n = 24_000;
         let m = 24_000;
 
