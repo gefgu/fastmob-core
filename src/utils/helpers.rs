@@ -285,18 +285,28 @@ pub(crate) fn is_valid_point(
 
 /// Runs `f(start, end, &mut out[start..end])` for every range, in parallel.
 ///
-/// The ranges must lie inside `out` and must not overlap (asserted in debug builds); they need
-/// not be sorted or cover `out`.
+/// The ranges need not be sorted or cover `out`, but must not overlap (only debug builds check
+/// that).
+///
+/// # Panics
+///
+/// If a range is reversed or ends past `out`.
 pub(crate) fn par_for_each_range_mut<T: Send>(
     out: &mut [T],
     ranges: &[(usize, usize)],
     f: impl Fn(usize, usize, &mut [T]) + Sync,
 ) {
     debug_assert_disjoint_ranges(out.len(), ranges);
+    let len = out.len();
     let out_addr = out.as_mut_ptr() as usize;
     ranges.par_iter().for_each(|&(start, end)| {
-        // SAFETY: the ranges lie inside `out` and do not overlap, so every call gets its own
-        // sub-slice, and `out` stays mutably borrowed until all calls finish.
+        assert!(
+            start <= end && end <= len,
+            "range ({start}, {end}) is invalid for {len} rows"
+        );
+        // SAFETY: the range lies inside `out` (checked above) and the caller guarantees the
+        // ranges do not overlap, so every call gets its own sub-slice. `out` stays mutably
+        // borrowed until all calls finish.
         let part =
             unsafe { std::slice::from_raw_parts_mut((out_addr as *mut T).add(start), end - start) };
         f(start, end, part);
