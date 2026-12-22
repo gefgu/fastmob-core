@@ -7,6 +7,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use super::h3::{INVALID_CELL, batch_latlng_to_cells};
+use crate::utils::helpers::validate_mask;
 
 /// Rows in a cell or cluster, and the first of them.
 #[derive(Debug, Clone, Copy)]
@@ -153,9 +154,7 @@ pub fn h3_connected_components(
         return Err("group_ends must be sorted and end at the coordinate length".to_string());
     }
 
-    if valid_rows.is_some_and(|valid| valid.len() != lats.len()) {
-        return Err("valid_rows must have the same length as the coordinate arrays".to_string());
-    }
+    validate_mask(valid_rows, lats.len(), "coordinates")?;
 
     let cells = batch_latlng_to_cells(lats, lngs, resolution, valid_rows);
 

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use super::{fill_per_user, flatten_per_user};
 use crate::utils::haversine::{adjacent_haversine_distances_into_km, haversine_km};
-use crate::utils::helpers::{is_valid_point, user_range};
+use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
 use crate::utils::{ranges_from_ends, validate_coord_ranges, validate_indexed_coord_ends_u64};
 
 type JumpLengthsPresortedResult = Result<(Vec<usize>, Vec<usize>, Vec<f64>), String>;
@@ -104,11 +104,7 @@ pub fn jump_lengths_indexed_impl(
     let total_started = Instant::now();
     let validation_started = Instant::now();
     validate_indexed_coord_ends_u64(latitudes, longitudes, indices, ends)?;
-    if let Some(valid_rows) = valid_rows
-        && valid_rows.len() != latitudes.len()
-    {
-        return Err("valid_rows and coordinates must have the same length".to_string());
-    }
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
     if profile {
         eprintln!(
             "[jump_lengths::rust] validation: {:.6}s",

@@ -12,7 +12,7 @@ use h3o::{CellIndex, LatLng};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::preprocessing::h3::INVALID_CELL;
-use crate::utils::helpers::{is_valid_point, user_range};
+use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
 
 /// `row_indices` value for items that stand for a location rather than one input row.
 const NO_ROW: usize = usize::MAX;
@@ -155,11 +155,7 @@ fn validate_inputs(
     {
         return Err("time_keys and coordinates must have the same length".to_string());
     }
-    if let Some(valid_rows) = valid_rows
-        && valid_rows.len() != latitudes.len()
-    {
-        return Err("valid_rows and coordinates must have the same length".to_string());
-    }
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
     if location_ids.len() != latitudes.len() {
         return Err("location_ids and coordinates must have the same length".to_string());
     }

@@ -4,7 +4,7 @@
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-use crate::utils::helpers::{is_valid_point, user_range};
+use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
 use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 
 /// One row per edge: `(lat_origins, lng_origins, lat_dests, lng_dests, n_trips, user_indices)`.
@@ -139,11 +139,7 @@ pub fn individual_mobility_network_indexed_impl(
     valid_rows: Option<&[bool]>,
 ) -> Result<MobilityNetworkData, String> {
     validate_indexed_coord_ends(latitudes, longitudes, indices, ends)?;
-    if let Some(valid_rows) = valid_rows
-        && valid_rows.len() != latitudes.len()
-    {
-        return Err("valid_rows and coordinates must have the same length".to_string());
-    }
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
 
     let per_user = (0..ends.len())
         .into_par_iter()
@@ -172,11 +168,7 @@ pub fn individual_mobility_network_presorted_impl(
     valid_rows: Option<&[bool]>,
 ) -> Result<MobilityNetworkData, String> {
     validate_coord_ends(latitudes, longitudes, ends)?;
-    if let Some(valid_rows) = valid_rows
-        && valid_rows.len() != latitudes.len()
-    {
-        return Err("valid_rows and coordinates must have the same length".to_string());
-    }
+    validate_mask(valid_rows, latitudes.len(), "coordinates")?;
 
     let per_user = (0..ends.len())
         .into_par_iter()
