@@ -27,18 +27,19 @@ fn fixture() -> Fixture {
         let (a, b) = (rng.gen_range(0..35), rng.gen_range(0..35));
         // Large random weights make ties between routes practically impossible.
         let (w, l) = (rng.gen_range(1..1_000_000), rng.gen_range(1.0..100.0));
-        (from.push(a), to.push(b), weight.push(w), length.push(l));
+        from.push(a);
+        to.push(b);
+        weight.push(w);
+        length.push(l);
         if a != b && best[a][b].is_none_or(|(old, _)| w < old) {
             best[a][b] = Some((w, l));
         }
     }
     // The highest node id must appear in an edge for the graph to know it.
-    (
-        from.push(NODES - 1),
-        to.push(NODES - 1),
-        weight.push(1),
-        length.push(1.0),
-    );
+    from.push(NODES - 1);
+    to.push(NODES - 1);
+    weight.push(1);
+    length.push(1.0);
     for k in 0..NODES {
         for i in 0..NODES {
             for j in 0..NODES {
