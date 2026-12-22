@@ -384,6 +384,7 @@ pub(crate) fn choose_location_geosim(
         }
         Action::IndividualReturn => make_individual_return(agent, agents, rng, scratch),
     };
+    // Spelled out on purpose: `find_map` over `actions` measured slower.
     let location = run(actions[0])
         .or_else(|| run(actions[1]))
         .or_else(|| run(actions[2]));
