@@ -8,7 +8,9 @@ use crate::utils::helpers::{debug_assert_unique_indices, is_valid_point, par_for
 
 /// Runs `flag_user` on every `(start, end)` range. Rows outside all ranges are kept.
 ///
-/// The ranges must not overlap (only debug builds check that).
+/// # Panics
+///
+/// If two ranges overlap, or a range is reversed or lies outside the rows.
 pub(super) fn keep_mask_for_ranges(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -17,24 +19,27 @@ pub(super) fn keep_mask_for_ranges(
     flag_user: impl Fn(&[f64], &[f64], &[f64], &mut [bool]) + Sync,
 ) -> Vec<bool> {
     let mut mask = vec![true; latitudes.len()];
-    // SAFETY: the ranges must not overlap. This is not enforced here: it is passed on to the
-    // callers of the public `*_trajectory_impl` functions, whose ranges are one per user.
-    unsafe {
-        par_for_each_range_mut(&mut mask, ranges, |start, end, keep| {
-            flag_user(
-                &latitudes[start..end],
-                &longitudes[start..end],
-                &timestamps_s[start..end],
-                keep,
-            )
-        });
-    }
+    par_for_each_range_mut(&mut mask, ranges, |start, end, keep| {
+        flag_user(
+            &latitudes[start..end],
+            &longitudes[start..end],
+            &timestamps_s[start..end],
+            keep,
+        )
+    });
     mask
 }
 
 /// Like [`keep_mask_for_ranges`], for users whose rows are `sorted_indices[ends[u - 1]..ends[u]]`.
 ///
 /// Null and non-finite rows are dropped without being shown to `flag_user`.
+///
+/// `sorted_indices` must list each row at most once: users are written from several threads, so
+/// a repeated row is a data race. Only debug builds check this.
+///
+/// # Panics
+///
+/// If an index is not a row of `latitudes`.
 pub(super) fn keep_mask_for_indexed(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -71,9 +76,11 @@ pub(super) fn keep_mask_for_indexed(
                 return;
             }
             let set_flag = |idx: usize, flag: bool| {
-                // SAFETY: every `idx` comes from `sorted_indices`, which lists each row once (see
-                // `debug_assert_unique_indices`), and reading the row's coordinates has already
-                // bounds-checked it, so no two threads write to the same slot.
+                // A row that `valid_rows` marks null is never read, so check the index here.
+                assert!(idx < n, "row index {idx} is out of bounds for {n} rows");
+                // SAFETY: `idx` is inside `mask` (checked above). No other thread writes this
+                // slot, provided the caller lists each row once in `sorted_indices`; only debug
+                // builds check that (`debug_assert_unique_indices`).
                 unsafe { *(mask_addr as *mut bool).add(idx) = flag }
             };
 
@@ -103,4 +110,27 @@ pub(super) fn keep_mask_for_indexed(
         },
     );
     mask
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keep_mask_for_indexed;
+
+    /// A null row is never read, so only the check before the write catches one past the end.
+    /// Debug builds stop earlier, in `debug_assert_unique_indices`, with the same words.
+    #[test]
+    #[should_panic(expected = "out of bounds for 1 rows")]
+    fn a_null_row_past_the_end_is_not_written() {
+        let idx = 1 << 20;
+        let valid = vec![false; idx + 1];
+        keep_mask_for_indexed(
+            &[0.0],
+            &[0.0],
+            &[0.0],
+            &[idx],
+            &[1],
+            Some(&valid),
+            |_, _, _, _| {},
+        );
+    }
 }

@@ -287,30 +287,20 @@ pub(crate) fn is_valid_point(
 ///
 /// The ranges need not be sorted or cover `out`.
 ///
-/// # Safety
-///
-/// The ranges must not overlap, or two threads get mutable slices of the same elements. Only
-/// debug builds check this.
-///
 /// # Panics
 ///
-/// If a range is reversed or ends past `out`.
-pub(crate) unsafe fn par_for_each_range_mut<T: Send>(
+/// Before any call to `f`, if two ranges overlap, or a range is reversed or ends past `out`.
+pub(crate) fn par_for_each_range_mut<T: Send>(
     out: &mut [T],
     ranges: &[(usize, usize)],
     f: impl Fn(usize, usize, &mut [T]) + Sync,
 ) {
-    debug_assert_disjoint_ranges(out.len(), ranges);
-    let len = out.len();
+    assert_disjoint_ranges(out.len(), ranges);
     let out_addr = out.as_mut_ptr() as usize;
     ranges.par_iter().for_each(|&(start, end)| {
-        assert!(
-            start <= end && end <= len,
-            "range ({start}, {end}) is invalid for {len} rows"
-        );
-        // SAFETY: the range lies inside `out` (checked above) and the caller guarantees the
-        // ranges do not overlap, so every call gets its own sub-slice. `out` stays mutably
-        // borrowed until all calls finish.
+        // SAFETY: the ranges lie inside `out` and do not overlap (`assert_disjoint_ranges`
+        // above), so every call gets its own sub-slice. `out` stays mutably borrowed until all
+        // calls finish.
         let part =
             unsafe { std::slice::from_raw_parts_mut((out_addr as *mut T).add(start), end - start) };
         f(start, end, part);
@@ -334,29 +324,82 @@ pub fn debug_assert_unique_indices(n: usize, indices: &[usize]) {
     }
 }
 
+/// Panics unless every range lies inside `0..n` and no two ranges share a row. Empty ranges
+/// hold no row, so they may be anywhere.
+fn assert_disjoint_ranges(n: usize, ranges: &[(usize, usize)]) {
+    for &(start, end) in ranges {
+        assert!(
+            start <= end && end <= n,
+            "range ({start}, {end}) is invalid for {n} rows"
+        );
+    }
+    // Ranges already in row order, the usual case, need no sorting.
+    if ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0) {
+        return;
+    }
+    let mut sorted: Vec<(usize, usize)> = ranges
+        .iter()
+        .copied()
+        .filter(|&(start, end)| start < end)
+        .collect();
+    sorted.sort_unstable();
+    for pair in sorted.windows(2) {
+        let (start, end) = pair[1];
+        assert!(
+            start >= pair[0].1,
+            "range ({start}, {end}) overlaps a previous range"
+        );
+    }
+}
+
 /// Debug-build check that per-user ranges are in bounds and do not overlap.
 pub fn debug_assert_disjoint_ranges(n: usize, ranges: &[(usize, usize)]) {
     if cfg!(debug_assertions) {
-        let mut sorted: Vec<(usize, usize)> = ranges.to_vec();
-        sorted.sort_unstable();
-        let mut previous_end = 0usize;
-        for (start, end) in sorted {
-            assert!(
-                start <= end && end <= n,
-                "range ({start}, {end}) is invalid for {n} rows"
-            );
-            assert!(
-                start >= previous_end,
-                "range ({start}, {end}) overlaps a previous range"
-            );
-            previous_end = end;
-        }
+        assert_disjoint_ranges(n, ranges);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::all_finite;
+    use super::{all_finite, par_for_each_range_mut};
+
+    /// Writes each range's start into its rows.
+    fn fill(len: usize, ranges: &[(usize, usize)]) -> Vec<usize> {
+        let mut out = vec![usize::MAX; len];
+        par_for_each_range_mut(&mut out, ranges, |start, _, part| part.fill(start));
+        out
+    }
+
+    #[test]
+    fn disjoint_ranges_may_be_unsorted_leave_gaps_or_be_empty() {
+        let out = fill(8, &[(5, 7), (0, 3), (1, 1), (7, 7)]);
+        let no = usize::MAX;
+        assert_eq!(out, [0, 0, 0, no, no, 5, 5, no]);
+    }
+
+    #[test]
+    #[should_panic(expected = "overlaps a previous range")]
+    fn overlapping_ranges_are_rejected() {
+        fill(8, &[(0, 4), (3, 8)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "overlaps a previous range")]
+    fn unsorted_overlapping_ranges_are_rejected() {
+        fill(8, &[(4, 8), (0, 2), (1, 3)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "is invalid for 8 rows")]
+    fn a_reversed_range_is_rejected() {
+        fill(8, &[(0, 4), (6, 2), (3, 5)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "is invalid for 8 rows")]
+    fn a_range_past_the_end_is_rejected() {
+        fill(8, &[(0, 9)]);
+    }
 
     #[test]
     fn all_finite_accepts_only_real_numbers() {

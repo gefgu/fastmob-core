@@ -159,7 +159,9 @@ fn filter_user_slice_into(
 
 /// Keep flag of every row, for users given as `(start, end)` row ranges.
 ///
-/// The ranges must not overlap (only debug builds check that).
+/// # Panics
+///
+/// If two ranges overlap, or a range is reversed or lies outside the rows.
 pub fn filter_trajectory_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -177,6 +179,13 @@ pub fn filter_trajectory_impl(
 }
 
 /// [`filter_trajectory_impl`] for indexed input. Null and non-finite rows are dropped.
+///
+/// `sorted_indices` must list each row at most once: users are written from several threads, so
+/// a repeated row is a data race. Only debug builds check this.
+///
+/// # Panics
+///
+/// If an index is not a row of `latitudes`.
 pub fn filter_trajectory_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],

@@ -225,7 +225,9 @@ fn is_valid_segment_row<T: Timestamp>(
 
 /// Segment id of every row, for users given as `(start, end)` row ranges.
 ///
-/// The ranges must not overlap (only debug builds check that).
+/// # Panics
+///
+/// If two ranges overlap, or a range is reversed or lies outside the rows.
 pub fn segment_trajectory_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -235,20 +237,16 @@ pub fn segment_trajectory_impl<T: Timestamp>(
     config: &SegmentConfig,
 ) -> Vec<u32> {
     let mut out = vec![0u32; latitudes.len()];
-    // SAFETY: the ranges must not overlap. This is not enforced here: it is this function's
-    // documented requirement on its callers, whose ranges are one per user.
-    unsafe {
-        par_for_each_range_mut(&mut out, ranges, |start, end, user_out| {
-            user_out.copy_from_slice(&segment_user_slice(
-                &latitudes[start..end],
-                &longitudes[start..end],
-                &timestamps[start..end],
-                bucket_ids.map(|ids| &ids[start..end]),
-                end - start,
-                config,
-            ));
-        });
-    }
+    par_for_each_range_mut(&mut out, ranges, |start, end, user_out| {
+        user_out.copy_from_slice(&segment_user_slice(
+            &latitudes[start..end],
+            &longitudes[start..end],
+            &timestamps[start..end],
+            bucket_ids.map(|ids| &ids[start..end]),
+            end - start,
+            config,
+        ));
+    });
     out
 }
 
@@ -256,6 +254,13 @@ pub fn segment_trajectory_impl<T: Timestamp>(
 ///
 /// Null and non-finite rows are hidden from the criterion but still labelled, with the id of the
 /// user's previous usable row (0 if there is none).
+///
+/// `sorted_indices` must list each row at most once: users are written from several threads, so
+/// a repeated row is a data race. Only debug builds check this.
+///
+/// # Panics
+///
+/// If an index is not a row of `latitudes`.
 #[allow(clippy::too_many_arguments)]
 pub fn segment_trajectory_indexed_impl<T: Timestamp>(
     latitudes: &[f64],
@@ -355,9 +360,11 @@ pub fn segment_trajectory_indexed_impl<T: Timestamp>(
                     last_id = valid_ids[valid_pos];
                     valid_pos += 1;
                 }
-                // SAFETY: the row index comes from `sorted_indices`, which lists each row once (see
-                // `debug_assert_unique_indices`) and was bounds-checked when the row was read, so no two threads
-                // write to the same slot.
+                // A row that `valid_rows` marks null is never read, so check the index here.
+                assert!(idx < n, "row index {idx} is out of bounds for {n} rows");
+                // SAFETY: `idx` is inside `global_out` (checked above). No other thread writes
+                // this slot, provided the caller lists each row once in `sorted_indices`; only
+                // debug builds check that (`debug_assert_unique_indices`).
                 unsafe {
                     *out_ptr.add(idx) = last_id;
                 }
@@ -451,6 +458,38 @@ mod tests {
         SegmentConfig::new(
             method, 45.0, 0.0, 1800.5, 5.0, 60.0, 120.0, 0.1, 5.0, 60.0, 0.0,
         )
+    }
+
+    /// A null row is never read, so only the check before the write catches one past the end.
+    /// Debug builds stop earlier, in `debug_assert_unique_indices`, with the same words.
+    #[test]
+    #[should_panic(expected = "out of bounds for 1 rows")]
+    fn a_null_row_past_the_end_is_not_written() {
+        let idx = 1 << 20;
+        let valid = vec![false; idx + 1];
+        segment_trajectory_indexed_impl(
+            &[0.0],
+            &[0.0],
+            &[0.0],
+            &[idx],
+            &[1],
+            Some(&valid),
+            None,
+            &config(SegmentMethod::ObservationGap),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "overlaps a previous range")]
+    fn overlapping_ranges_are_rejected() {
+        segment_trajectory_impl(
+            &[0.0; 4],
+            &[0.0; 4],
+            &[0.0; 4],
+            &[(0, 3), (2, 4)],
+            None,
+            &config(SegmentMethod::ObservationGap),
+        );
     }
 
     const METHODS: [SegmentMethod; 5] = [
