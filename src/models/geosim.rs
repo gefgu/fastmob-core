@@ -475,6 +475,16 @@ pub fn simulate_geosim_impl(
     let alpha_param = 1.0 + beta;
     let lambda_ = 1.0 / tau;
 
+    // Each agent has one random stream per use (stream 1 draws its starting place), so that
+    // when it moves says nothing about where it goes.
+    let stream = |purpose: u64| -> Vec<Xoshiro256PlusPlus> {
+        (0..n_agents)
+            .map(|i| Xoshiro256PlusPlus::seed_from_u64(derive_agent_seed(master_seed, i, purpose)))
+            .collect()
+    };
+    let mut choice_rngs = stream(0);
+    let mut time_rngs = stream(2);
+
     // 1. Initial places and first move times.
     let mut agents: Vec<GeoSimAgentState> = (0..n_agents)
         .map(|_| GeoSimAgentState::new(n_locations, start_ts))
@@ -495,8 +505,7 @@ pub fn simulate_geosim_impl(
         agent.home_location = loc;
         agent.visit(loc);
 
-        let mut rng = Xoshiro256PlusPlus::seed_from_u64(derive_agent_seed(master_seed, i, 0));
-        let wait_h = sample_tpl_rng(&mut rng, xmin, alpha_param, lambda_);
+        let wait_h = sample_tpl_rng(&mut time_rngs[i], xmin, alpha_param, lambda_);
         agent.time_next_move = start_ts + (wait_h * SECONDS_PER_HOUR) as i64;
     }
 
@@ -511,10 +520,6 @@ pub fn simulate_geosim_impl(
         out_lats_vec.push(lats[agent.current_location]);
         out_lngs_vec.push(lngs[agent.current_location]);
     }
-
-    let mut rngs: Vec<Xoshiro256PlusPlus> = (0..n_agents)
-        .map(|i| Xoshiro256PlusPlus::seed_from_u64(derive_agent_seed(master_seed, i, 0)))
-        .collect();
 
     let mut heap: BinaryHeap<(Reverse<i64>, usize)> = BinaryHeap::new();
     for (i, agent) in agents.iter().enumerate() {
@@ -548,7 +553,7 @@ pub fn simulate_geosim_impl(
             agent,
             &agents,
             &mut graph,
-            &mut rngs[agent],
+            &mut choice_rngs[agent],
             rho,
             gamma,
             alpha,
@@ -564,7 +569,7 @@ pub fn simulate_geosim_impl(
             timestamp: current_ts,
         });
 
-        let wait_h = sample_tpl_rng(&mut rngs[agent], xmin, alpha_param, lambda_);
+        let wait_h = sample_tpl_rng(&mut time_rngs[agent], xmin, alpha_param, lambda_);
         let next_ts = current_ts + (wait_h * SECONDS_PER_HOUR) as i64;
         agents[agent].time_next_move = next_ts;
 
@@ -587,4 +592,73 @@ pub fn simulate_geosim_impl(
     );
 
     Ok((out_agents, out_lats_vec, out_lngs_vec, out_ts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mean hours until the first move, of the agents whose first move explores and of those
+    /// whose first move returns.
+    fn mean_first_waits(seed: u64) -> (f64, f64) {
+        let n_agents = 4000;
+        let neighbor_starts = vec![0; n_agents + 1];
+        let starting_locs = vec![0; n_agents];
+        // With one visited place, the first move explores with probability rho = 0.5. The waiting
+        // time is near `xmin - tau ln(1 - u)`, so a shared `u` would show.
+        let (agents, lats, _, timestamps) = simulate_geosim_impl(
+            &[0.0, 1.0],
+            &[0.0, 1.0],
+            &neighbor_starts,
+            &[],
+            0.5,
+            0.2,
+            0.0,
+            0.0,
+            5.0,
+            10.0,
+            0,
+            1000 * 3600,
+            1,
+            3600,
+            n_agents,
+            Some(seed),
+            Some(&starting_locs),
+        )
+        .unwrap();
+
+        let mut seen = vec![false; n_agents];
+        let (mut explored, mut returned) = ((0.0, 0), (0.0, 0));
+        // Rows are in time order after each agent's start row.
+        for row in n_agents..agents.len() {
+            let agent = agents[row] as usize - 1;
+            if !std::mem::replace(&mut seen[agent], true) {
+                let group = if lats[row] == 1.0 {
+                    &mut explored
+                } else {
+                    &mut returned
+                };
+                group.0 += timestamps[row] as f64 / SECONDS_PER_HOUR;
+                group.1 += 1;
+            }
+        }
+        (
+            explored.0 / f64::from(explored.1),
+            returned.0 / f64::from(returned.1),
+        )
+    }
+
+    #[test]
+    fn first_move_choice_does_not_depend_on_the_first_waiting_time() {
+        let (explorers, returners) = mean_first_waits(42);
+        assert!(
+            (explorers - returners).abs() < 0.5,
+            "explorers waited {explorers} h, returners {returners} h"
+        );
+    }
+
+    #[test]
+    fn a_seed_reproduces_the_simulation() {
+        assert_eq!(mean_first_waits(7), mean_first_waits(7));
+    }
 }
