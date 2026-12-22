@@ -90,7 +90,8 @@ pub fn expand_5min_trajectory_batch_indexed_impl(
 // --------------------------------------------------------------------------
 
 /// `(user_range_idx, run_start_timestamp_ms, location_code, run_length)`, one entry per run of
-/// marks at the same location rather than per mark.
+/// marks at the same location rather than per mark. A run ends at midnight (timestamps read as
+/// UTC), so every day with marks has its own entry and callers can count days.
 ///
 /// Mobility profiling only needs adjacency and run lengths, and the compression keeps long
 /// imputed stretches from exhausting memory. Marks with no location produce nothing and do not
@@ -98,6 +99,7 @@ pub fn expand_5min_trajectory_batch_indexed_impl(
 pub type ExpandTrajectoryWithImputationBatchResult = (Vec<usize>, Vec<i64>, Vec<u32>, Vec<u32>);
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
+const DAY_MS: i64 = 24 * HOUR_MS;
 
 /// Hour of day (0-23), naive timestamps being read as UTC.
 fn hour_of_day(timestamp_ms: i64) -> u32 {
@@ -210,8 +212,10 @@ fn expand_5min_with_imputation_for_user(
         if let Some(location) = location {
             let is_return = !seen.insert(location);
             match &mut current_run {
-                Some((_, run_location, run_length, run_is_return))
-                    if *run_location == location && *run_is_return == is_return =>
+                Some((run_start, run_location, run_length, run_is_return))
+                    if *run_location == location
+                        && *run_is_return == is_return
+                        && run_start.div_euclid(DAY_MS) == t.div_euclid(DAY_MS) =>
                 {
                     *run_length += 1;
                 }
@@ -381,12 +385,12 @@ mod tests {
     }
 
     #[test]
-    fn long_run_across_a_gap_compresses_to_a_single_return_record() {
-        // Two home stays three days apart: every home-window mark in between is imputed, and all
-        // but the very first (exploration) compress into one run.
-        let three_days_ms = 3 * 24 * HOUR_MS;
-        let start = vec![ms(2, 0), three_days_ms + ms(2, 0)];
-        let end = vec![ms(2, 0), three_days_ms + ms(2, 0)];
+    fn a_long_run_across_a_gap_compresses_to_one_record_per_day() {
+        // Two home stays three days apart: every home-window mark in between is imputed. All but
+        // the very first (exploration) are returns, one run for each day they fall on.
+        let day = 24 * HOUR_MS;
+        let start = vec![ms(2, 0), 3 * day + ms(2, 0)];
+        let end = vec![ms(2, 0), 3 * day + ms(2, 0)];
         let location_codes = vec![HOME, HOME];
         let sorted_indices = vec![0usize, 1usize];
         let ends = vec![2usize];
@@ -398,13 +402,17 @@ mod tests {
                 &sorted_indices,
                 &ends,
             );
-        assert_eq!(ts, vec![ms(2, 0), ms(2, 5)]);
-        assert_eq!(loc, vec![HOME, HOME]);
-        assert_eq!(run_len[0], 1, "first slice is home's first-ever occurrence");
-        assert!(
-            run_len[1] > 100,
-            "expected a long compressed return run, got {}",
-            run_len[1]
+        assert_eq!(
+            ts,
+            vec![
+                ms(2, 0),
+                ms(2, 5),
+                day + ms(2, 0),
+                2 * day + ms(2, 0),
+                3 * day + ms(2, 0)
+            ]
         );
+        assert_eq!(loc, vec![HOME; 5]);
+        assert_eq!(run_len, vec![1, 47, 48, 48, 1]);
     }
 }
