@@ -1,28 +1,41 @@
+//! EPR ("exploration and preferential return") model: at each step an agent either explores a
+//! new place, chosen by a gravity model, or returns to a visited one in proportion to how often
+//! it has been there. Waiting times between moves follow a truncated power law.
+
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rayon::prelude::*;
 
+use crate::constants::SECONDS_PER_HOUR;
 use crate::models::od::{CachedGravityOdRows, validate_equal_lengths};
 use crate::models::shared::{
-    cdf_choice, derive_agent_seed, estimate_records_per_agent, sample_tpl_rng,
-    validate_starting_locs_length, weighted_choice_excluding,
+    cdf_choice, clear_visits, derive_agent_seed, draw_tpl, estimate_records_per_agent,
+    record_visit, sample_tpl_rng, validate_starting_locs_length, weighted_choice_excluding,
 };
 
+/// `(agent ids, latitudes, longitudes, timestamps in seconds)`, agent ids starting at 1.
 type EprResult = Result<(Vec<i64>, Vec<f64>, Vec<f64>, Vec<i64>), String>;
 
+/// Model parameters shared by all agents.
 #[derive(Clone, Copy)]
 pub struct EprConfig<'a> {
+    /// Gravity probabilities used to pick places to explore.
     pub od_rows: &'a CachedGravityOdRows<'a>,
+    /// Number of locations.
     pub n: usize,
+    /// With `S` places visited so far, an agent explores with probability `rho * S^-gamma`.
     pub rho: f64,
     pub gamma: f64,
+    /// Waiting times (hours) follow `x^-alpha * e^(-lambda x)` for `x >= xmin`.
     pub alpha: f64,
     pub lambda_: f64,
     pub xmin: f64,
+    /// Simulated period, in Unix seconds.
     pub start_ts: u64,
     pub end_ts: u64,
 }
 
+/// Buffers each worker thread reuses from agent to agent.
 struct AgentThreadState {
     visited_locs: Vec<usize>,
     visit_counts: Vec<u32>,
@@ -39,30 +52,10 @@ impl AgentThreadState {
     }
 }
 
-#[inline(always)]
-fn record_visits(
-    visited_locs: &mut Vec<usize>,
-    visit_counts: &mut [u32],
-    total_visits: &mut f64,
-    loc: usize,
-) {
-    if visit_counts[loc] == 0 {
-        visited_locs.push(loc);
-    }
-    visit_counts[loc] += 1;
-    *total_visits += 1.0;
-}
-
-#[inline(always)]
-fn clear_visits(visited_locs: &mut Vec<usize>, visit_counts: &mut [u32], total_visits: &mut f64) {
-    for &loc in visited_locs.iter() {
-        visit_counts[loc] = 0;
-    }
-    visited_locs.clear();
-    *total_visits = 0.0;
-}
-
-#[allow(clippy::too_many_arguments)]
+/// Simulates one agent and appends its records to the `out_*` vectors.
+///
+/// `visited_locs`, `visit_counts` (length `config.n`) and `total_visits` are its visit history
+/// and must be empty on entry; the caller clears them before reusing them.
 pub fn simulate_one_epr_agent(
     agent_id: usize,
     starting_loc: usize,
@@ -86,10 +79,10 @@ pub fn simulate_one_epr_agent(
     out_ts.push(cur_ts as i64);
     out_lats.push(lats[cur_loc]);
     out_lons.push(lons[cur_loc]);
-    record_visits(visited_locs, visit_counts, total_visits, cur_loc);
+    record_visit(visited_locs, visit_counts, total_visits, cur_loc);
 
     let wait_h = sample_tpl_rng(&mut rng, config.xmin, config.alpha, config.lambda_);
-    cur_ts += (wait_h * 3600.0) as u64;
+    cur_ts += (wait_h * SECONDS_PER_HOUR) as u64;
 
     while cur_ts < config.end_ts {
         let n_visited = visited_locs.len();
@@ -108,13 +101,18 @@ pub fn simulate_one_epr_agent(
         out_ts.push(cur_ts as i64);
         out_lats.push(lats[cur_loc]);
         out_lons.push(lons[cur_loc]);
-        record_visits(visited_locs, visit_counts, total_visits, cur_loc);
+        record_visit(visited_locs, visit_counts, total_visits, cur_loc);
         let wait_h = sample_tpl_rng(&mut rng, config.xmin, config.alpha, config.lambda_);
-        cur_ts += (wait_h * 3600.0) as u64;
+        cur_ts += (wait_h * SECONDS_PER_HOUR) as u64;
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Simulates `n_agents` EPR agents in parallel.
+///
+/// `beta` and `tau` set the waiting times (`alpha = 1 + beta`, `lambda = 1 / tau`, in hours).
+/// The gravity model is described by `rels` (location relevance), `deterrence_type`/`_arg` and
+/// the two exponents. Agents start at `starting_locs_slice` if given, else at a random place.
+/// A `master_seed` makes the output reproducible.
 pub fn simulate_epr_agents_from_cached_od_impl(
     lats: &[f64],
     lons: &[f64],
@@ -229,6 +227,9 @@ pub fn simulate_epr_agents_from_cached_od_impl(
     Ok((out_agents, out_lats, out_lons_, out_ts))
 }
 
+/// `n` draws from the truncated power law used for waiting times (see [`EprConfig::alpha`]).
+///
+/// Never returns if `xmin` or `lambda_` is not a positive finite number.
 pub fn model_truncated_power_law_samples(
     xmin: f64,
     alpha: f64,
@@ -237,13 +238,7 @@ pub fn model_truncated_power_law_samples(
     seed: u64,
 ) -> Vec<f64> {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
-    let mut result = Vec::with_capacity(n);
-    while result.len() < n {
-        let u: f64 = rng.gen_range(0.0_f64..1.0);
-        let x = xmin - (1.0 / lambda_) * (1.0 - u).ln();
-        if rng.gen_range(0.0_f64..1.0) < (x / xmin).powf(-alpha) {
-            result.push(x);
-        }
-    }
-    result
+    (0..n)
+        .map(|_| draw_tpl(&mut rng, xmin, alpha, lambda_))
+        .collect()
 }
