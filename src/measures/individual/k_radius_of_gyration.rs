@@ -95,6 +95,14 @@ fn k_radius_of_rows(
     weighted_radius_km(&top)
 }
 
+/// A radius over no location would be a meaningless 0.
+fn validate_k(k: usize) -> Result<(), String> {
+    if k == 0 {
+        return Err("k must be at least 1".to_string());
+    }
+    Ok(())
+}
+
 /// Checks that there is one timestamp per coordinate row.
 fn validate_timestamps(timestamps: &[f64], rows: usize) -> Result<(), String> {
     if timestamps.len() != rows {
@@ -110,6 +118,7 @@ pub fn k_radius_of_gyration_km(
     visit_counts: Vec<u64>,
     k: usize,
 ) -> Result<f64, String> {
+    validate_k(k)?;
     if coords.len() != visit_counts.len() {
         return Err("coords and visit_counts must have the same length".to_string());
     }
@@ -130,6 +139,7 @@ pub fn k_radius_of_gyration_indexed_impl(
     k: usize,
     valid_rows: Option<&[bool]>,
 ) -> Result<Vec<f64>, String> {
+    validate_k(k)?;
     validate_indexed_coord_ends(latitudes, longitudes, indices, ends)?;
     validate_timestamps(timestamps, latitudes.len())?;
     validate_mask(valid_rows, latitudes.len(), "coordinates")?;
@@ -154,6 +164,7 @@ pub fn k_radius_of_gyration_impl(
     ranges: &[(usize, usize)],
     k: usize,
 ) -> Result<Vec<f64>, String> {
+    validate_k(k)?;
     validate_coord_ranges(latitudes, longitudes, ranges)?;
     validate_timestamps(timestamps, latitudes.len())?;
 
@@ -171,6 +182,7 @@ pub fn k_radius_of_gyration_from_ends_impl(
     ends: &[usize],
     k: usize,
 ) -> Result<Vec<f64>, String> {
+    validate_k(k)?;
     validate_coord_ends(latitudes, longitudes, ends)?;
     validate_timestamps(timestamps, latitudes.len())?;
 
@@ -178,4 +190,19 @@ pub fn k_radius_of_gyration_from_ends_impl(
         .into_par_iter()
         .map(|i| k_radius_of_rows(latitudes, longitudes, timestamps, user_range(ends, i), k))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn k_of_zero_is_an_error_in_every_entry_point() {
+        let x = [1.0, 2.0];
+        assert!(k_radius_of_gyration_km(vec![(1.0, 1.0)], vec![1], 0).is_err());
+        assert!(k_radius_of_gyration_impl(&x, &x, &x, &[(0, 2)], 0).is_err());
+        assert!(k_radius_of_gyration_from_ends_impl(&x, &x, &x, &[2], 0).is_err());
+        assert!(k_radius_of_gyration_indexed_impl(&x, &x, &x, &[0, 1], &[2], 0, None).is_err());
+        assert!(k_radius_of_gyration_from_ends_impl(&x, &x, &x, &[2], 1).is_ok());
+    }
 }
