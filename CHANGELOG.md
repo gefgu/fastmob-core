@@ -1,0 +1,62 @@
+# Changelog
+
+## 0.3.1
+
+The public API of 0.3.0 is unchanged apart from the additions below. Several results and error
+cases differ.
+
+### Memory safety
+
+- `filter_trajectory_indexed_impl` and the other indexed segment and keep-mask functions could
+  write out of bounds (segfault) for an index past the end, and raced on a repeated index.
+- The range-based `*_trajectory_impl` functions gave two threads the same rows when ranges
+  overlapped; only debug builds checked.
+- The co-location time index was unsound on 32-bit x86.
+
+### Behaviour changes
+
+Input checks:
+
+- Overlapping or out-of-bounds ranges now panic in release builds too.
+- Indexed functions reject a `valid_rows` mask that does not have one entry per row: an error
+  where they return a `Result`, a panic otherwise.
+- A row index listed twice in the indexed segment and keep-mask functions gets an unspecified
+  value in release builds (debug builds panic).
+- `h3_connected_components` words the mask-length error like the other functions.
+- The `k_radius_of_gyration*` functions return an error for `k == 0` instead of a radius of 0.
+
+Home detection:
+
+- With `start_night < end_night` the night window now covers only those hours: 1 to 5 means
+  01:00-05:00. Before, it covered the whole day.
+- `start_night == end_night` is now an error.
+
+Privacy:
+
+- The `HomeWork` attack uses each user's two **most** visited locations, ties going to the
+  smallest cell centre. It used the two least visited ones, as scikit-mobility does.
+
+Simplification:
+
+- Chan-Chin, Imai-Iri and `farthest_feasible_index` only accept a segment if every point it
+  skips is within the tolerance. Results change wherever a point was out of bounds: more points
+  are kept, and both methods are slower on dense data.
+
+Other results:
+
+- A seeded GeoSim run produces different output: move times and move choices now come from
+  separate random streams.
+- `expand_trajectory` ends each run of imputed points at midnight, so a gap spanning several
+  days yields one run per day.
+- Cubic-spline interpolation computes the second derivatives correctly. It applied half the
+  curvature and left a kink at every point, so inserted points change.
+
+### Fixes
+
+- `gravity_matrix_impl` returns an empty matrix for no locations instead of panicking.
+
+### Added
+
+- `DailyMotifOptions::carry_over_previous_night` (off by default) and the
+  `compute_daily_motifs_*_with_options` functions, to start a day where the previous night was
+  spent.

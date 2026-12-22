@@ -13,6 +13,8 @@ keywords = ["mobility", "trajectory", "geospatial", "gis", "analysis"]
 categories = ["algorithms", "science"]
 include = [
     "src/**",
+    "tests/**",
+    "CHANGELOG.md",
     "Cargo.toml",
     "README.md",
     "LICENSE",
