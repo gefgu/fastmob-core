@@ -17,15 +17,28 @@ struct HomeInputs<'a> {
     hours: &'a [f64],
 }
 
-/// Hours from `start` through midnight up to, not including, `end`.
+/// Hours from `start` up to, not including, `end`, through midnight if `start` is the larger.
 struct NightWindow {
     start: f64,
     end: f64,
 }
 
 impl NightWindow {
+    fn new(start: f64, end: f64) -> Result<Self, String> {
+        if start == end {
+            return Err(
+                "start_night and end_night must differ, or the night window is empty".to_string(),
+            );
+        }
+        Ok(Self { start, end })
+    }
+
     fn contains(&self, hour: f64) -> bool {
-        hour >= self.start || hour < self.end
+        if self.start < self.end {
+            hour >= self.start && hour < self.end
+        } else {
+            hour >= self.start || hour < self.end
+        }
     }
 }
 
@@ -63,6 +76,9 @@ fn best_location(
 }
 
 /// Home of each `(start, end)` range. Coordinates must be finite.
+///
+/// Night is the hours from `start_night` up to, not including, `end_night`, running through
+/// midnight if `start_night > end_night`. Equal values are an error.
 pub fn home_location_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -81,10 +97,7 @@ pub fn home_location_impl(
         longitudes,
         hours,
     };
-    let night = NightWindow {
-        start: start_night,
-        end: end_night,
-    };
+    let night = NightWindow::new(start_night, end_night)?;
     let homes: Vec<(f64, f64)> = ranges
         .par_iter()
         .map(|&(start, end)| best_location(&inputs, start..end, &night))
@@ -111,10 +124,7 @@ pub fn home_location_from_ends_impl(
         longitudes,
         hours,
     };
-    let night = NightWindow {
-        start: start_night,
-        end: end_night,
-    };
+    let night = NightWindow::new(start_night, end_night)?;
     let homes: Vec<(f64, f64)> = (0..ends.len())
         .into_par_iter()
         .map(|i| best_location(&inputs, user_range(ends, i), &night))
@@ -144,10 +154,7 @@ pub fn home_location_indexed_impl(
         longitudes,
         hours,
     };
-    let night = NightWindow {
-        start: start_night,
-        end: end_night,
-    };
+    let night = NightWindow::new(start_night, end_night)?;
     let homes: Vec<(f64, f64)> = (0..ends.len())
         .into_par_iter()
         .map(|i| {
@@ -162,4 +169,57 @@ pub fn home_location_indexed_impl(
         })
         .collect();
     Ok(homes.into_iter().unzip())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The home of a user seen three times at noon at latitude 1 and once at 02:00 at latitude 2,
+    /// from each of the three entry points.
+    fn homes(start_night: f64, end_night: f64) -> [Result<f64, String>; 3] {
+        let lats = [1.0, 1.0, 1.0, 2.0];
+        let hours = [12.0, 12.0, 12.0, 2.0];
+        let first_lat = |result: Result<HomeResults, String>| result.map(|homes| homes.0[0]);
+        [
+            first_lat(home_location_impl(
+                &lats,
+                &lats,
+                &hours,
+                &[(0, 4)],
+                start_night,
+                end_night,
+            )),
+            first_lat(home_location_from_ends_impl(
+                &lats,
+                &lats,
+                &hours,
+                &[4],
+                start_night,
+                end_night,
+            )),
+            first_lat(home_location_indexed_impl(
+                &lats,
+                &lats,
+                &hours,
+                &[0, 1, 2, 3],
+                &[4],
+                start_night,
+                end_night,
+                None,
+            )),
+        ]
+    }
+
+    #[test]
+    fn a_night_window_wraps_past_midnight_only_if_it_starts_after_it_ends() {
+        assert_eq!(homes(22.0, 7.0), [Ok(2.0), Ok(2.0), Ok(2.0)]);
+        assert_eq!(homes(1.0, 5.0), [Ok(2.0), Ok(2.0), Ok(2.0)]);
+        assert_eq!(homes(12.0, 13.0), [Ok(1.0), Ok(1.0), Ok(1.0)]);
+    }
+
+    #[test]
+    fn an_empty_night_window_is_an_error() {
+        assert!(homes(5.0, 5.0).iter().all(Result::is_err));
+    }
 }
