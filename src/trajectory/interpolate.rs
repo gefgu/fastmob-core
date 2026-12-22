@@ -114,7 +114,7 @@ fn natural_cubic_spline_second_derivatives(t: &[f64], y: &[f64]) -> Vec<f64> {
 
     let mut alpha = vec![0.0; n];
     for i in 1..n - 1 {
-        alpha[i] = 3.0 * ((y[i + 1] - y[i]) / h[i] - (y[i] - y[i - 1]) / h[i - 1]);
+        alpha[i] = 6.0 * ((y[i + 1] - y[i]) / h[i] - (y[i] - y[i - 1]) / h[i - 1]);
     }
 
     let mut l = vec![1.0; n];
