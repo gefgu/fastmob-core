@@ -1,12 +1,15 @@
+//! Distances behind the visitation law: from each visitor's home to the location visited.
+
 use rayon::prelude::*;
 
 use crate::utils::haversine::haversine_km;
 
-fn visitation_distances_impl(
-    home_latitudes: &[f64],
-    home_longitudes: &[f64],
-    location_latitudes: &[f64],
-    location_longitudes: &[f64],
+/// Distance in km from `home[i]` to `location[i]`, for every `i`.
+pub fn visitation_distances_km(
+    home_latitudes: Vec<f64>,
+    home_longitudes: Vec<f64>,
+    location_latitudes: Vec<f64>,
+    location_longitudes: Vec<f64>,
 ) -> Result<Vec<f64>, String> {
     if home_latitudes.len() != home_longitudes.len() {
         return Err("home_latitudes and home_longitudes must have the same length".to_string());
@@ -31,18 +34,4 @@ fn visitation_distances_impl(
             )
         })
         .collect())
-}
-
-pub fn visitation_distances_km(
-    home_latitudes: Vec<f64>,
-    home_longitudes: Vec<f64>,
-    location_latitudes: Vec<f64>,
-    location_longitudes: Vec<f64>,
-) -> Result<Vec<f64>, String> {
-    visitation_distances_impl(
-        &home_latitudes,
-        &home_longitudes,
-        &location_latitudes,
-        &location_longitudes,
-    )
 }

@@ -1,15 +1,15 @@
-//! Sparse aggregation for spatio-temporal volume distributions.
+//! Spatio-temporal volume distribution (STVD): the mean number of users present in each area in
+//! each 10-minute slot of the day.
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-const TEN_MINUTES_US: i64 = 10 * 60 * 1_000_000;
-const MINUTES_PER_DAY: u16 = 24 * 60;
+use crate::constants::MINUTES_PER_DAY;
 
-/// One expanded 10-minute presence slot: a user seen in an area on a given
-/// calendar date (day-of-week is redundant with date but kept alongside it
-/// so the sort groups every downstream consumer needs are already adjacent).
+const TEN_MINUTES_US: i64 = 10 * 60 * 1_000_000;
+
+/// A user present in an area during one 10-minute slot.
 type PresenceEntry = (
     u32, /* area */
     i32, /* date */
@@ -18,6 +18,7 @@ type PresenceEntry = (
     u32, /* user */
 );
 
+/// Appends one entry per 10-minute slot (UTC) from the slot of `start` to that of `end`.
 fn expand_row(
     area: u32,
     user: u32,
@@ -34,7 +35,7 @@ fn expand_row(
             .ok_or_else(|| "timestamp is outside the supported date range".to_string())?;
         let date = dt.date_naive();
         let minute = (dt.hour() * 60 + dt.minute()) as u16;
-        debug_assert!(minute < MINUTES_PER_DAY);
+        debug_assert!(usize::from(minute) < MINUTES_PER_DAY);
         out.push((
             area,
             date.num_days_from_ce(),
@@ -49,21 +50,17 @@ fn expand_row(
     Ok(())
 }
 
-// TODO(cleanup): every 10-minute slot is materialised before de-duplication, so memory grows with total stay duration; profile before optimising.
-/// Aggregate coded stays into `(area_code, ten-minute-bin, mean_volume)` rows.
+/// Aggregates stays into sorted `(area_code, minute_of_day, mean_volume)` rows.
 ///
-/// `area_codes`/`user_codes`/`starts_us`/`ends_us` are dense value buffers (Unix
-/// microseconds for the timestamps); `valid_rows[i] == false` (or an out-of-range
-/// row when the option is `None` is never invalid -- every row is valid) excludes
-/// row `i`, matching the Arrow-nullability convention used across the crate. A
-/// stay with `start > end` is skipped (produces zero bins), matching the Python
-/// reference this replaced.
+/// Stays are given in Unix microseconds; rows with `valid_rows[i] == false` are ignored, and so
+/// are stays ending in an earlier 10-minute slot than they start in.
 ///
-/// Expansion into per-row presence slots and the union-by-sort distinct-user
-/// count are both parallelized: expansion is an embarrassingly parallel
-/// per-row map, and deduplicating repeated `(area, date, dow, minute, user)`
-/// entries only needs adjacent duplicates to collide, which a sort guarantees
-/// without ever materializing a per-slot hash set.
+/// 1. Expand every stay into one entry per 10-minute slot.
+/// 2. Sort, then count distinct users per `(area, date, slot)`.
+/// 3. Average over the dates of each weekday on which the area was visited, then over the seven
+///    weekdays.
+///
+/// Every slot of every stay is held in memory, so memory grows with the total stay duration.
 pub fn mean_area_volume_impl(
     area_codes: &[u32],
     user_codes: &[u32],
@@ -104,10 +101,7 @@ pub fn mean_area_volume_impl(
 
     entries.par_sort_unstable();
 
-    // Collapse sorted (area, date, dow, minute, user) entries into distinct-user
-    // counts per slot. Because the sort's last key is `user`, repeats of the same
-    // user within a slot are adjacent, so a single linear scan reproduces exactly
-    // what `HashSet::len()` would have counted -- without ever allocating one.
+    // Distinct users per slot. `user` is the last sort key, so repeats are adjacent.
     let mut presence_counts: Vec<(u32, i32, u8, u16, f64)> = Vec::new();
     let mut iter = entries.into_iter();
     if let Some((mut cur_area, mut cur_date, mut cur_dow, mut cur_minute, mut last_user)) =
@@ -133,9 +127,6 @@ pub fn mean_area_volume_impl(
         presence_counts.push((cur_area, cur_date, cur_dow, cur_minute, count as f64));
     }
 
-    // From here on the working set is bounded by distinct (area, dow[, date],
-    // minute) combinations actually observed, not by raw input rows, so plain
-    // hash maps are the right tool again.
     let mut dates_per_area_dow: FxHashMap<(u32, u8), FxHashSet<i32>> = FxHashMap::default();
     let mut dow_sum: FxHashMap<(u32, u8, u16), f64> = FxHashMap::default();
     for (area, date, dow, minute, count) in presence_counts {
@@ -235,9 +226,7 @@ mod tests {
         assert!(mean_area_volume_impl(&[1], &[1], &[1], &[1], Some(&[true, false])).is_err());
     }
 
-    /// Brute-force reference mirroring the pre-rewrite implementation: a
-    /// `HashMap<key, HashSet<user>>` reference structure, kept solely to
-    /// differentially test the sort-based rewrite above.
+    /// A straightforward hash-set version to compare the sort-based one against.
     fn brute_force_reference(
         areas: &[u32],
         users: &[u32],
@@ -296,8 +285,7 @@ mod tests {
         result
     }
 
-    /// Deterministic xorshift PRNG -- avoids pulling in a `rand` dev-dependency
-    /// just for this one differential test.
+    /// Deterministic xorshift generator.
     struct XorShift(u64);
     impl XorShift {
         fn next(&mut self) -> u64 {
@@ -341,10 +329,7 @@ mod tests {
 
             let expected = brute_force_reference(&areas, &users, &starts, &ends);
             let actual = run(&areas, &users, &starts, &ends).unwrap();
-            // Both sides sum per-(area,dow) contributions in hash-map iteration
-            // order, which differs between the two implementations, so floating
-            // point summation order (and therefore rounding) can differ too --
-            // compare keys exactly and means within an epsilon instead of bit-exact.
+            // Means are summed in different orders, so compare them with a tolerance.
             assert_eq!(
                 actual.len(),
                 expected.len(),

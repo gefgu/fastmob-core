@@ -2,12 +2,12 @@
 
 use rustc_hash::FxHashMap;
 
-/// Count users that visited each unordered pair of distinct locations.
+/// Counts the users that visited both locations of each pair, as sorted
+/// `(rank_a, rank_b, users)` with `rank_a < rank_b`.
 ///
-/// `user_codes` and `location_ranks` must contain one row per distinct
-/// user-location membership. Location ranks are the row positions in the
-/// caller's global location catalogue, which gives edges a stable orientation
-/// without imposing an order on the location IDs themselves.
+/// Row `i` says that user `user_codes[i]` visited the location at position `location_ranks[i]` of
+/// the caller's location catalogue. Ranks give each edge a stable orientation; repeated rows
+/// count once.
 pub fn interest_network_impl(
     user_codes: &[u32],
     location_ranks: &[u32],

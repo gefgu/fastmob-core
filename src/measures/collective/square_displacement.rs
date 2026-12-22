@@ -1,11 +1,23 @@
+//! Mean square displacement: how far users get from their first point within a time window.
+
 use crate::utils::haversine::haversine_km;
+use crate::utils::helpers::{is_valid_point, user_range};
 use crate::utils::validate_indexed_coord_ends;
 
+/// Squared haversine distance in km².
 pub fn square_displacement_km2(lat0: f64, lng0: f64, lat_t: f64, lng_t: f64) -> f64 {
     let d = haversine_km(lat0, lng0, lat_t, lng_t);
     d * d
 }
 
+/// Mean over users of the squared distance in km² from a user's first point to their last point
+/// within `delta_s` seconds of it. 0 if no user has a usable row.
+///
+/// Each user's rows must be in time order. Null and non-finite rows are skipped.
+///
+/// # Panics
+///
+/// `valid_rows`, when given, must cover every coordinate row; its length is not checked.
 pub fn mean_square_displacement_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -25,15 +37,11 @@ pub fn mean_square_displacement_indexed_impl(
     let mut count = 0usize;
 
     for i in 0..ends.len() {
-        let start = if i == 0 { 0 } else { ends[i - 1] };
-        let end = ends[i];
-        let valid: Vec<usize> = indices[start..end]
+        let valid: Vec<usize> = indices[user_range(ends, i)]
             .iter()
             .copied()
             .filter(|&idx| {
-                valid_rows.is_none_or(|v| v[idx])
-                    && latitudes[idx].is_finite()
-                    && longitudes[idx].is_finite()
+                is_valid_point(latitudes, longitudes, valid_rows, idx)
                     && timestamps_s[idx].is_finite()
             })
             .collect();
@@ -43,7 +51,6 @@ pub fn mean_square_displacement_indexed_impl(
         let first_idx = valid[0];
         let t_limit = timestamps_s[first_idx] + delta_s;
 
-        // valid is in chronological order (time-ordered ranges)
         let mut rt_idx = first_idx;
         for &idx in &valid {
             if timestamps_s[idx] <= t_limit {

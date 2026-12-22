@@ -1,3 +1,5 @@
+//! Measures over all users together.
+
 pub mod interest_network;
 pub mod square_displacement;
 pub mod stvd;

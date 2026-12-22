@@ -54,12 +54,15 @@ pub fn jensen_shannon_divergence_impl(
     Ok(0.5 * (left + right))
 }
 
-/// Mean per-column Jensen-Shannon divergence between two `[category, time_bin]`
-/// matrices, given in column-major slices of equal length.
+/// Mean Jensen-Shannon divergence over the columns (time bins) of two `[category][time_bin]`
+/// matrices.
 ///
-/// Columns where both sides are entirely zero contribute nothing and are
-/// skipped rather than counted as a zero divergence, matching the Python
-/// implementation: an hour nobody was active in should not dilute the mean.
+/// NaN counts as zero. Columns that are all zero in both matrices are left out of the mean, so
+/// that hours without activity do not dilute it.
+///
+/// # Panics
+///
+/// If the rows of a matrix have different lengths.
 pub fn time_bin_matrix_jsd_impl(matrix1: &[Vec<f64>], matrix2: &[Vec<f64>]) -> Result<f64, String> {
     if matrix1.len() != matrix2.len() {
         return Err("matrix1/matrix2 must have the same number of category rows".to_string());

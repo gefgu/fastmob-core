@@ -1,11 +1,9 @@
 //! Kullback-Leibler divergence for paired discrete distributions.
 
-/// Return ``D_KL(p || q)`` after independently normalizing raw counts.
+/// `D_KL(p || q)` of two distributions or raw counts, as `scipy.stats.entropy(p, q)` computes it.
 ///
-/// The numerical behavior intentionally follows the historical
-/// ``scipy.stats.entropy(p, q)`` use: zero reference mass contributes zero,
-/// positive reference mass over zero predicted mass is infinite, and invalid
-/// totals/values naturally propagate as ``NaN``.
+/// Zero mass in `p` contributes nothing, mass in `p` where `q` has none gives infinity, and bad
+/// totals or values give NaN.
 pub fn kullback_leibler_divergence_impl(p: &[f64], q: &[f64]) -> Result<f64, String> {
     if p.len() != q.len() {
         return Err(format!(
