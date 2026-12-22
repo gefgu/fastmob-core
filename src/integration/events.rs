@@ -1,19 +1,14 @@
-//! Trajectory/event spatiotemporal join: for each trajectory point, find the
-//! nearest (by Haversine distance) reference event whose timestamp falls
-//! within a symmetric time window -- the PyMove `join_with_events` semantics
-//! (`utils.integration.join_with_events`): among events within
-//! `[t - window, t + window]`, pick the spatially nearest one, not the
-//! temporally nearest one.
+//! Join trajectory points with events, like PyMove's `join_with_events`: among the events
+//! within a time window around a point, take the **spatially** nearest one, not the temporally
+//! nearest one.
 
 use crate::utils::haversine::haversine_km;
 use rayon::prelude::*;
 
-/// Reference events to search, already sorted ascending by time (callers
-/// sort once outside this function, since one sorted reference set serves
-/// every query in the batch). `original_index[j]` maps sorted position `j`
-/// back to the reference dataframe's original row, so the Python wrapper
-/// can gather id/category columns after the fact without carrying them
-/// through Rust.
+/// The events to search, sorted by time (ascending).
+///
+/// The caller sorts once and reuses the set for every query. `original_index[j]` is the row,
+/// before sorting, of the event at sorted position `j`.
 pub struct SortedReferenceEvents<'a> {
     pub lat: &'a [f64],
     pub lng: &'a [f64],
@@ -21,18 +16,14 @@ pub struct SortedReferenceEvents<'a> {
     pub original_index: &'a [usize],
 }
 
-/// For each query point `(query_lat[i], query_lng[i], query_time_ms[i])`, finds
-/// the nearest reference event whose time lies within `[time -
-/// window_ms, time + window_ms]`. `query_time_ms`/`time_sorted`/`window_ms`
-/// are unit-agnostic `i64` deltas; the Python wrapper feeds millisecond
-/// Unix timestamps (matching `fastmob.utils._common._extract_timestamps`'s
-/// default unit).
+/// For each query point, the nearest event with a time in
+/// `[query_time - window_ms, query_time + window_ms]` (both ends included).
 ///
-/// Returns `(nearest_idx, dist_m)`: `nearest_idx[i]` is the reference's
-/// *original* row index for query `i`'s nearest in-window event, or `-1` if
-/// none qualify; `dist_m[i]` is that event's Haversine distance in metres,
-/// or `f64::INFINITY` if none qualify. Ties (equal distance) keep the
-/// event encountered first in sorted-time order.
+/// Times are compared as plain integers, so any unit works if all arguments share it (the
+/// Python layer passes milliseconds).
+///
+/// Returns `(nearest_idx, dist_m)`: the event's original row and distance in metres, or `-1`
+/// and `INFINITY` if no event is in the window. On equal distance the earlier event wins.
 pub fn nearest_event_within_window(
     query_lat: &[f64],
     query_lng: &[f64],
