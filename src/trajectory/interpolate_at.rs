@@ -1,19 +1,21 @@
-//! Point-in-time position queries.
+//! "Where was each user at time t?" for one or more query timestamps.
 //!
-//! `fastmob.trajectory.interpolate_at` answers "where was this user at time
-//! t?" for one or more query timestamps, independently per user. Unlike
-//! [`super::interpolate`], this never changes the row count: output is
-//! exactly `num_users * num_query_times` triples in user-major order, so no
-//! per-user boundary arrays are needed.
+//! Unlike [`super::interpolate`], the number of rows is fixed: the output has one entry per
+//! user per query time, grouped by user (`num_users * num_query_times` entries).
 
 use rayon::prelude::*;
 use std::str::FromStr;
 
-use crate::utils::validate_coord_ends;
+use super::{gather_valid_points, validate_times_len};
+use crate::utils::helpers::user_range;
+use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 
+/// How to estimate a position between two recorded points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PositionQueryMethod {
+    /// Straight line between the two surrounding points, weighted by time.
     Linear,
+    /// The surrounding point closest in time (the earlier one on a tie).
     Nearest,
 }
 
@@ -29,10 +31,10 @@ impl FromStr for PositionQueryMethod {
     }
 }
 
-/// Queries one user's chronologically-sorted, already-null-filtered slice at
-/// every timestamp in `query_times`. A query time outside
-/// `[times[0], times[n-1]]` is marked invalid (`NaN`/`false`) rather than
-/// raising, matching this codebase's validity-mask convention.
+/// Positions of one user at each of `query_times`, as `(lats, lngs, valid)`.
+///
+/// The points must be in time order. A query before the first or after the last point gets
+/// `NaN` coordinates and `valid = false`.
 fn query_user_slice(
     lats: &[f64],
     lngs: &[f64],
@@ -104,23 +106,11 @@ fn flatten_per_user(
     (out_lats, out_lngs, out_valid)
 }
 
-fn is_valid_row(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    timestamps_s: &[f64],
-    valid_rows: Option<&[bool]>,
-    idx: usize,
-) -> bool {
-    valid_rows.is_none_or(|v| v[idx])
-        && latitudes[idx].is_finite()
-        && longitudes[idx].is_finite()
-        && timestamps_s[idx].is_finite()
-}
-
 type PositionQueryResult = Result<(Vec<f64>, Vec<f64>, Vec<bool>), String>;
 
-/// Batched, indexed entry point. Handles nulls natively per Rule 2.
-#[allow(clippy::too_many_arguments)]
+/// Position queries for every user, reading rows through `sorted_indices` / `ends`.
+///
+/// Rows that are null or non-finite are skipped. Returns `(lats, lngs, valid)` grouped by user.
 pub fn interpolate_at_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -131,38 +121,35 @@ pub fn interpolate_at_indexed_impl(
     query_times_s: &[f64],
     method: PositionQueryMethod,
 ) -> PositionQueryResult {
-    crate::utils::validate_indexed_coord_ends(latitudes, longitudes, sorted_indices, ends)?;
-    if timestamps_s.len() != latitudes.len() {
-        return Err(
-            "latitudes, longitudes, and timestamps_s must have the same length".to_string(),
-        );
-    }
+    validate_indexed_coord_ends(latitudes, longitudes, sorted_indices, ends)?;
+    validate_times_len(latitudes, timestamps_s)?;
 
     let per_user: Vec<(Vec<f64>, Vec<f64>, Vec<bool>)> = (0..ends.len())
         .into_par_iter()
         .map(|i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
-            let mut lats = Vec::with_capacity(end - start);
-            let mut lngs = Vec::with_capacity(end - start);
-            let mut times = Vec::with_capacity(end - start);
-            for &idx_u32 in &sorted_indices[start..end] {
-                let idx = idx_u32;
-                if is_valid_row(latitudes, longitudes, timestamps_s, valid_rows, idx) {
-                    lats.push(latitudes[idx]);
-                    lngs.push(longitudes[idx]);
-                    times.push(timestamps_s[idx]);
-                }
-            }
-            query_user_slice(&lats, &lngs, &times, query_times_s, method)
+            let points = gather_valid_points(
+                latitudes,
+                longitudes,
+                timestamps_s,
+                &sorted_indices[user_range(ends, i)],
+                valid_rows,
+            );
+            query_user_slice(
+                &points.lats,
+                &points.lngs,
+                &points.times,
+                query_times_s,
+                method,
+            )
         })
         .collect();
 
     Ok(flatten_per_user(per_user))
 }
 
-/// Batched, presorted-contiguous-ranges entry point. Assumes pre-cleaned
-/// input (the `presorted=True` escape hatch); no null handling.
+/// [`interpolate_at_indexed_impl`] for rows already grouped by user and sorted by time.
+///
+/// No null handling: the columns must be clean.
 pub fn interpolate_at_presorted_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -172,21 +159,16 @@ pub fn interpolate_at_presorted_impl(
     method: PositionQueryMethod,
 ) -> PositionQueryResult {
     validate_coord_ends(latitudes, longitudes, ends)?;
-    if timestamps_s.len() != latitudes.len() {
-        return Err(
-            "latitudes, longitudes, and timestamps_s must have the same length".to_string(),
-        );
-    }
+    validate_times_len(latitudes, timestamps_s)?;
 
     let per_user: Vec<(Vec<f64>, Vec<f64>, Vec<bool>)> = (0..ends.len())
         .into_par_iter()
         .map(|i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
+            let rows = user_range(ends, i);
             query_user_slice(
-                &latitudes[start..end],
-                &longitudes[start..end],
-                &timestamps_s[start..end],
+                &latitudes[rows.clone()],
+                &longitudes[rows.clone()],
+                &timestamps_s[rows],
                 query_times_s,
                 method,
             )

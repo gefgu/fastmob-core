@@ -1,32 +1,24 @@
-//! Kalman constant-velocity (CV) trajectory smoother.
+//! Kalman constant-velocity trajectory smoother, ported from MovingPandas' `KalmanSmootherCV`.
 //!
-//! Ported from MovingPandas' `KalmanSmootherCV`, which itself builds a
-//! `CombinedLinearGaussianTransitionModel([ConstantVelocity, ConstantVelocity])`
-//! (Stone Soup) -- i.e. two *independent* 1D constant-velocity Kalman
-//! filters, one per planar axis, each state `[position, velocity]`. Rather
-//! than carrying a coupled 4x4 state (`[px,vx,py,vy]`), this kernel runs the
-//! same 1D filter/smoother twice (once on `x_km`, once on `y_km`), matching
-//! that decoupling exactly and keeping every matrix operation a closed-form
-//! 2x2 (no `nalgebra`/`ndarray` dependency needed).
+//! The two planar axes are independent, so instead of one 4x4 filter the same 1D
+//! `[position, velocity]` filter and smoother runs once for x and once for y. Every matrix is
+//! then a 2x2 with a closed-form inverse, and no linear algebra crate is needed.
 //!
-//! Unlike `interpolate` (which inserts new points and changes row count),
-//! `smooth` replaces every existing row's position at its original
-//! timestamp: output cardinality always equals input cardinality. Invalid
-//! rows (per Rule 2 -- excluded from a user's chronological slice) are left
-//! as `NaN` in the output, since there is no meaningful smoothed position
-//! for a row with no source coordinate.
+//! Smoothing replaces each row's position and never changes the row count. Rows that are null
+//! or non-finite are left out of the filter and come back as `NaN`.
 
 use std::str::FromStr;
 
 use rayon::prelude::*;
 
+use super::{gather_valid_points, validate_times_len};
 use crate::utils::haversine::{
     local_planar_km_params, project_local_planar_km_with_params, unproject_local_planar_km,
 };
-use crate::utils::validate_coord_ends;
+use crate::utils::helpers::user_range;
+use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 
-/// The one shipped named smoothing algorithm (room to grow, matching
-/// `InterpolationMethod`'s enum-of-named-methods shape).
+/// Smoothing algorithm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmoothMethod {
     KalmanCv,
@@ -43,17 +35,13 @@ impl FromStr for SmoothMethod {
     }
 }
 
-/// Parameters for the Kalman CV smoother. Isotropic (one noise pair applied
-/// to both axes) -- simpler than MovingPandas' scalar-or-(x,y)-pair option;
-/// anisotropic support is a natural, low-risk future extension.
+/// Settings for the smoother. The same noise values apply to both axes.
 #[derive(Clone, Copy)]
 pub struct SmoothConfig {
     pub method: SmoothMethod,
-    /// Acceleration-noise standard deviation (km), i.e. how strongly the
-    /// constant-velocity assumption is enforced. Higher -> less smoothing.
+    /// Acceleration noise (km). Higher trusts constant velocity less, so smooths less.
     pub process_noise_std_km: f64,
-    /// Assumed GPS measurement noise standard deviation (km). Higher ->
-    /// smoother, more-corrected output.
+    /// GPS measurement noise (km). Higher smooths more.
     pub measurement_noise_std_km: f64,
 }
 
@@ -71,17 +59,12 @@ impl SmoothConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Closed-form 2x2 matrix / 2-vector helpers for a 1D [position, velocity]
-// constant-velocity Kalman filter + RTS smoother.
-// ---------------------------------------------------------------------------
+// ---- 2x2 matrix helpers for the 1D [position, velocity] filter ----
 
 #[derive(Clone, Copy)]
 struct Vec2(f64, f64);
 
-/// Symmetric-by-construction 2x2 matrix `[[a, b], [c, d]]` (covariances kept
-/// symmetric by the update equations below, so `b` and `c` coincide in
-/// practice, but both are tracked to avoid asserting it).
+/// 2x2 matrix `[[a, b], [c, d]]`.
 #[derive(Clone, Copy)]
 struct Mat2 {
     a: f64,
@@ -152,6 +135,7 @@ impl Mat2 {
     }
 }
 
+/// State transition over `dt` seconds: position advances by `velocity * dt`.
 fn transition(dt: f64) -> Mat2 {
     Mat2 {
         a: 1.0,
@@ -161,9 +145,8 @@ fn transition(dt: f64) -> Mat2 {
     }
 }
 
-/// Discretized white-noise-acceleration process covariance for a 1D
-/// constant-velocity model over a `dt`-second step, with `q` the
-/// acceleration-noise power spectral density (`process_noise_std_km^2`).
+/// Process noise covariance of a constant-velocity model over `dt` seconds, where `q` is the
+/// squared acceleration noise.
 fn process_noise(dt: f64, q: f64) -> Mat2 {
     let dt2 = dt * dt;
     let dt3 = dt2 * dt;
@@ -175,6 +158,7 @@ fn process_noise(dt: f64, q: f64) -> Mat2 {
     }
 }
 
+/// What the backward pass needs from one forward step.
 struct FilterStep {
     x_pred: Vec2,
     p_pred: Mat2,
@@ -183,17 +167,18 @@ struct FilterStep {
     f: Mat2,
 }
 
-/// Forward Kalman filter + backward RTS smoother over one axis'
-/// chronologically-ordered `(position_km, time_s)` samples. Requires
-/// `positions.len() >= 2` (callers handle shorter slices as a no-op).
+/// Smooths one axis' positions (km) sampled at `times_s`. Needs at least 2 samples.
+///
+/// 1. Forward Kalman filter, starting at the first position with zero velocity and a very
+///    uncertain velocity.
+/// 2. Backward Rauch-Tung-Striebel pass, so each estimate also uses later samples.
 fn kalman_smooth_1d(positions: &[f64], times_s: &[f64], q: f64, r: f64) -> Vec<f64> {
     let n = positions.len();
     debug_assert_eq!(n, times_s.len());
 
     let mut steps: Vec<FilterStep> = Vec::with_capacity(n);
 
-    // Initialize at the first observation with zero velocity and a wide
-    // velocity prior (no information about initial speed yet).
+    // 1. Forward filter. The initial speed is unknown, hence the wide velocity prior.
     let x0 = Vec2(positions[0], 0.0);
     let p0 = Mat2 {
         a: r,
@@ -245,7 +230,7 @@ fn kalman_smooth_1d(positions: &[f64], times_s: &[f64], q: f64, r: f64) -> Vec<f
         p = p_filt;
     }
 
-    // Backward Rauch-Tung-Striebel smoother pass.
+    // 2. Backward smoothing pass.
     let mut smoothed_x = vec![Vec2(0.0, 0.0); n];
     let mut smoothed_p = vec![steps[n - 1].p_filt; n];
     smoothed_x[n - 1] = steps[n - 1].x_filt;
@@ -271,9 +256,8 @@ fn kalman_smooth_1d(positions: &[f64], times_s: &[f64], q: f64, r: f64) -> Vec<f
     smoothed_x.into_iter().map(|v| v.0).collect()
 }
 
-/// Runs the configured smoothing algorithm over one user's
-/// chronologically-sorted, already-null-filtered slice. Returns the
-/// smoothed `(lats, lngs)`, same length and order as the input slice.
+/// Smooths one user's time-ordered points and returns `(lats, lngs)` of the same length:
+/// project to a local plane, smooth x and y separately, project back.
 fn kalman_smooth_user_slice(
     lats: &[f64],
     lngs: &[f64],
@@ -302,19 +286,7 @@ fn kalman_smooth_user_slice(
 
 type SmoothResult = Result<(Vec<f64>, Vec<f64>), String>;
 
-fn is_valid_indexed_row(
-    lats: &[f64],
-    lngs: &[f64],
-    times: &[f64],
-    valid_rows: Option<&[bool]>,
-    idx: usize,
-) -> bool {
-    valid_rows.is_none_or(|v| v[idx])
-        && lats[idx].is_finite()
-        && lngs[idx].is_finite()
-        && times[idx].is_finite()
-}
-
+/// Dispatches to the configured smoothing method.
 fn smooth_slice(
     lats: &[f64],
     lngs: &[f64],
@@ -326,10 +298,9 @@ fn smooth_slice(
     }
 }
 
-/// Batched, indexed entry point (one call covers every user, rows addressed
-/// through `sorted_indices`/`ends`). Handles nulls natively per Rule 2:
-/// invalid rows are excluded from the per-user chronological slice before
-/// smoothing, and left as `NaN` in the output (row count never changes).
+/// Smooths every user's trajectory, reading rows through `sorted_indices` / `ends`.
+///
+/// Returns `(lats, lngs)` in the original row order, with `NaN` for skipped rows.
 pub fn smooth_trajectory_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -339,34 +310,23 @@ pub fn smooth_trajectory_indexed_impl(
     valid_rows: Option<&[bool]>,
     config: &SmoothConfig,
 ) -> SmoothResult {
-    crate::utils::validate_indexed_coord_ends(latitudes, longitudes, sorted_indices, ends)?;
-    if timestamps_s.len() != latitudes.len() {
-        return Err(
-            "latitudes, longitudes, and timestamps_s must have the same length".to_string(),
-        );
-    }
+    validate_indexed_coord_ends(latitudes, longitudes, sorted_indices, ends)?;
+    validate_times_len(latitudes, timestamps_s)?;
 
     let n = latitudes.len();
     let per_user: Vec<(Vec<usize>, Vec<f64>, Vec<f64>)> = (0..ends.len())
         .into_par_iter()
         .map(|i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
-            let mut idxs = Vec::with_capacity(end - start);
-            let mut lats = Vec::with_capacity(end - start);
-            let mut lngs = Vec::with_capacity(end - start);
-            let mut times = Vec::with_capacity(end - start);
-            for &idx_u32 in &sorted_indices[start..end] {
-                let idx = idx_u32;
-                if is_valid_indexed_row(latitudes, longitudes, timestamps_s, valid_rows, idx) {
-                    idxs.push(idx_u32);
-                    lats.push(latitudes[idx]);
-                    lngs.push(longitudes[idx]);
-                    times.push(timestamps_s[idx]);
-                }
-            }
-            let (smoothed_lats, smoothed_lngs) = smooth_slice(&lats, &lngs, &times, config);
-            (idxs, smoothed_lats, smoothed_lngs)
+            let points = gather_valid_points(
+                latitudes,
+                longitudes,
+                timestamps_s,
+                &sorted_indices[user_range(ends, i)],
+                valid_rows,
+            );
+            let (smoothed_lats, smoothed_lngs) =
+                smooth_slice(&points.lats, &points.lngs, &points.times, config);
+            (points.rows, smoothed_lats, smoothed_lngs)
         })
         .collect();
 
@@ -381,10 +341,9 @@ pub fn smooth_trajectory_indexed_impl(
     Ok((out_lats, out_lngs))
 }
 
-/// Batched, presorted-contiguous-ranges entry point. Assumes pre-cleaned
-/// input (the `presorted=True` escape hatch); no null handling. Each range
-/// is already the caller's original row order, so output arrays are simply
-/// the per-user results concatenated in range order -- no scatter needed.
+/// [`smooth_trajectory_indexed_impl`] for rows already grouped by user and sorted by time.
+///
+/// No null handling: the columns must be clean.
 pub fn smooth_trajectory_presorted_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -393,21 +352,16 @@ pub fn smooth_trajectory_presorted_impl(
     config: &SmoothConfig,
 ) -> SmoothResult {
     validate_coord_ends(latitudes, longitudes, ends)?;
-    if timestamps_s.len() != latitudes.len() {
-        return Err(
-            "latitudes, longitudes, and timestamps_s must have the same length".to_string(),
-        );
-    }
+    validate_times_len(latitudes, timestamps_s)?;
 
     let per_user: Vec<(Vec<f64>, Vec<f64>)> = (0..ends.len())
         .into_par_iter()
         .map(|i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
+            let rows = user_range(ends, i);
             smooth_slice(
-                &latitudes[start..end],
-                &longitudes[start..end],
-                &timestamps_s[start..end],
+                &latitudes[rows.clone()],
+                &longitudes[rows.clone()],
+                &timestamps_s[rows],
                 config,
             )
         })

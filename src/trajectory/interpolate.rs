@@ -1,18 +1,9 @@
-//! Named trajectory gap-filling algorithms.
+//! Trajectory gap filling (`fastmob.trajectory.interpolate`).
 //!
-//! `fastmob.trajectory.interpolate` exposes one `method=` string that
-//! resolves, on the Python side, to an [`InterpolationMethod`] variant
-//! carried by [`InterpolationConfig`] -- mirrors
-//! `fastmob-core::preprocessing::simplify`'s single-config-struct shape.
-//!
-//! Insertion policy (shared by all four methods, matching PTRAIL's
-//! `Interpolation.interpolate_position`): for every gap between two
-//! chronologically consecutive points whose time delta exceeds
-//! `sampling_rate_s`, exactly **one** new point is inserted at
-//! `t[i-1] + sampling_rate_s` -- the gap is not filled iteratively down to
-//! `sampling_rate_s`-sized steps. Original points are always re-emitted
-//! verbatim, so the output is a flat, expanded, still-chronological
-//! trajectory (variable row count per user), not a per-user list column.
+//! All methods share one insertion rule, the same as PTRAIL's `interpolate_position`: when two
+//! consecutive points are more than `sampling_rate_s` apart, exactly **one** point is added at
+//! `t[i-1] + sampling_rate_s`. Long gaps are not filled step by step. The original points are
+//! always kept unchanged, so each user's output is still in time order but may be longer.
 
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -21,15 +12,22 @@ use std::str::FromStr;
 
 use geo::{Destination, Haversine, Point};
 
+use super::{gather_valid_points, validate_times_len};
+use crate::constants::SECONDS_PER_HOUR;
 use crate::utils::haversine::haversine_km;
-use crate::utils::validate_coord_ends;
+use crate::utils::helpers::user_range;
+use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 
-/// The four shipped named interpolation algorithms.
+/// How the position of an inserted point is estimated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InterpolationMethod {
+    /// Straight line between the two ends of the gap.
     Linear,
+    /// Natural cubic spline through all of the user's points (linear if fewer than 4).
     CubicSpline,
+    /// Cubic curve that starts with the velocity of the previous step.
     Kinematic,
+    /// The linear position plus a random displacement.
     RandomWalk,
 }
 
@@ -47,26 +45,18 @@ impl FromStr for InterpolationMethod {
     }
 }
 
-/// Parameters for every shipped interpolation method. Only the field(s)
-/// relevant to `method` are used per call, mirroring `SimplifyConfig`'s flat
-/// carry-every-parameter shape.
+/// Settings for [`InterpolationMethod`]. Each method reads only the fields it needs.
 #[derive(Clone, Copy)]
 pub struct InterpolationConfig {
     pub method: InterpolationMethod,
-    /// Maximum time gap (seconds) allowed between consecutive points before a
-    /// single interpolated point is inserted at `t[i-1] + sampling_rate_s`.
+    /// A gap longer than this many seconds gets one inserted point.
     pub sampling_rate_s: f64,
-    /// Kinematic-only safety clamp: if the fitted kinematic position implies
-    /// a speed from the preceding point above this bound, fall back to
-    /// linear interpolation for that gap instead (guards against noisy
-    /// velocity estimates producing wild extrapolation artifacts).
+    /// Kinematic only: if the curve implies a faster speed than this, use the linear position
+    /// (noisy velocity estimates can otherwise throw the point far away).
     pub max_speed_kmh: f64,
-    /// Random-walk-only perturbation magnitude: the half-normal standard
-    /// deviation (km) of the random displacement applied on top of the
-    /// linear-interpolated base position.
+    /// Random walk only: standard deviation (km) of the displacement's half-normal length.
     pub step_std_km: f64,
-    /// Random-walk-only RNG seed. Combined with a per-user offset so
-    /// different users in the same call draw independent sequences.
+    /// Random walk only: seed; user `i` uses `seed + i`.
     pub seed: u64,
 }
 
@@ -88,14 +78,12 @@ impl InterpolationConfig {
     }
 }
 
+/// `(lats, lngs, times, user_index)` of the expanded trajectories.
 type InterpolationResult = Result<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<usize>), String>;
 
-// ---------------------------------------------------------------------------
-// Natural cubic spline (second-derivative-zero boundary conditions).
-// ---------------------------------------------------------------------------
+// ---- Natural cubic spline (second-derivative-zero boundary conditions). ----
 
-/// Keep only strictly-increasing `t` nodes (first occurrence wins), needed
-/// because a natural cubic spline fit requires distinct x-nodes.
+/// Drops points whose time does not increase: a cubic spline needs distinct x-nodes.
 fn dedupe_by_time(times: &[f64], lats: &[f64], lngs: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let mut ts = Vec::with_capacity(times.len());
     let mut la = Vec::with_capacity(times.len());
@@ -110,9 +98,8 @@ fn dedupe_by_time(times: &[f64], lats: &[f64], lngs: &[f64]) -> (Vec<f64>, Vec<f
     (ts, la, lo)
 }
 
-/// Second derivatives at each node of a natural cubic spline through
-/// strictly-increasing `t`, solved via the standard tridiagonal (Thomas
-/// algorithm) system.
+/// Second derivative at every node of the natural cubic spline through `(t, y)` (Thomas
+/// algorithm). `t` must be strictly increasing.
 fn natural_cubic_spline_second_derivatives(t: &[f64], y: &[f64]) -> Vec<f64> {
     let n = t.len();
     let mut m = vec![0.0; n];
@@ -145,6 +132,7 @@ fn natural_cubic_spline_second_derivatives(t: &[f64], y: &[f64]) -> Vec<f64> {
     m
 }
 
+/// Value at `query_t` on the spline segment `seg..seg + 1`, given the second derivatives `m`.
 fn evaluate_cubic_spline(t: &[f64], y: &[f64], m: &[f64], seg: usize, query_t: f64) -> f64 {
     let h = t[seg + 1] - t[seg];
     let a = (t[seg + 1] - query_t) / h;
@@ -154,15 +142,13 @@ fn evaluate_cubic_spline(t: &[f64], y: &[f64], m: &[f64], seg: usize, query_t: f
         + ((a.powi(3) - a) * m[seg] + (b.powi(3) - b) * m[seg + 1]) * (h * h) / 6.0
 }
 
-// ---------------------------------------------------------------------------
-// Kinematic (velocity-continuous Hermite cubic) interpolation.
-// ---------------------------------------------------------------------------
+// ---- Kinematic (velocity-continuous Hermite cubic) interpolation. ----
 
-// TODO(cleanup): the 1e-12 determinant threshold is absolute: gaps shorter than ~3 ms silently return (0, 0); make it scale-relative.
-/// Solves `b, c` for `p(t) = x0 + v0*t + b*t^2/2 + c*t^3/6` such that
-/// `p(dt) = x1` and `p'(dt) = (x1 - x0) / dt` (the gap's own secant slope,
-/// used as the exit-velocity boundary condition -- matches PTRAIL's
-/// `kinematic_help` coefficient derivation).
+/// Finds `b, c` in `p(t) = x0 + v0*t + b*t²/2 + c*t³/6` such that `p(dt) = x1` and the exit
+/// velocity equals the gap's average velocity `(x1 - x0) / dt` (as PTRAIL does).
+///
+/// Returns `(0, 0)` when the determinant is below 1e-12. The threshold is absolute, so gaps of
+/// only a few milliseconds fall back to it.
 fn kinematic_solve(x0: f64, v0: f64, x1: f64, dt: f64) -> (f64, f64) {
     let v1 = (x1 - x0) / dt;
     let a11 = dt * dt / 2.0;
@@ -180,28 +166,26 @@ fn kinematic_solve(x0: f64, v0: f64, x1: f64, dt: f64) -> (f64, f64) {
     (b, c)
 }
 
+/// Evaluates the kinematic cubic at time `t` after the gap starts.
 fn kinematic_eval(x0: f64, v0: f64, b: f64, c: f64, t: f64) -> f64 {
     x0 + v0 * t + b * t * t / 2.0 + c * t * t * t / 6.0
 }
 
-// ---------------------------------------------------------------------------
-// Random-walk perturbation.
-// ---------------------------------------------------------------------------
+// ---- Random-walk perturbation. ----
 
-/// Standard-normal sample via the Box-Muller transform (avoids adding
-/// `rand_distr` as a new dependency for a single distribution).
+/// Standard normal sample (Box-Muller, to avoid depending on `rand_distr`).
 fn standard_normal_sample(rng: &mut Xoshiro256PlusPlus) -> f64 {
     let u1: f64 = rng.gen_range(0.0_f64..1.0).max(1e-12);
     let u2: f64 = rng.gen_range(0.0_f64..1.0);
     (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
 }
 
-// ---------------------------------------------------------------------------
-// Per-user gap-fill.
-// ---------------------------------------------------------------------------
+// ---- Per-user gap-fill. ----
 
+/// `(times, lat second derivatives, lats, lng second derivatives, lngs)`.
 type CubicSplineFit = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
 
+/// Fits latitude and longitude splines over time; `None` with fewer than 4 distinct times.
 fn fit_cubic_spline(times: &[f64], lats: &[f64], lngs: &[f64]) -> Option<CubicSplineFit> {
     let (dt_times, dt_lats, dt_lngs) = dedupe_by_time(times, lats, lngs);
     if dt_times.len() <= 3 {
@@ -212,9 +196,14 @@ fn fit_cubic_spline(times: &[f64], lats: &[f64], lngs: &[f64]) -> Option<CubicSp
     Some((dt_times, lat_m, dt_lats, lng_m, dt_lngs))
 }
 
+/// Spline position at `t_new` in the segment starting at node `t0`; `None` if `t0` is not a
+/// node.
+///
+/// # Panics
+///
+/// Panics if a spline node is NaN. The entry points skip or forbid non-finite timestamps.
 fn cubic_spline_point(spline: &CubicSplineFit, t0: f64, t_new: f64) -> Option<(f64, f64)> {
     let (sp_times, lat_m, sp_lats, lng_m, sp_lngs) = spline;
-    // TODO(cleanup): partial_cmp().unwrap() panics on NaN; use total_cmp and reject non-finite timestamps up front.
     match sp_times.binary_search_by(|probe| probe.partial_cmp(&t0).unwrap()) {
         Ok(seg) if seg + 1 < sp_times.len() => Some((
             evaluate_cubic_spline(sp_times, sp_lats, lat_m, seg, t_new),
@@ -224,11 +213,10 @@ fn cubic_spline_point(spline: &CubicSplineFit, t0: f64, t_new: f64) -> Option<(f
     }
 }
 
-/// Runs the configured algorithm over one user's chronologically-sorted,
-/// already-null-filtered slice. Returns the expanded `(lats, lngs, times)`
-/// triple (original points re-emitted verbatim, plus at most one inserted
-/// point per exceeded gap).
-#[allow(clippy::too_many_arguments)]
+/// Fills one user's gaps. The points must be in time order.
+///
+/// Returns `(lats, lngs, times)`: the input points plus one point per gap longer than
+/// `sampling_rate_s`.
 fn interpolate_user_slice(
     lats: &[f64],
     lngs: &[f64],
@@ -285,7 +273,7 @@ fn interpolate_user_slice(
                             kinematic_eval(lng0, v0_lng, b_lng, c_lng, config.sampling_rate_s),
                         );
                         let implied_speed_kmh = haversine_km(lat0, lng0, candidate.0, candidate.1)
-                            / (config.sampling_rate_s / 3600.0);
+                            / (config.sampling_rate_s / SECONDS_PER_HOUR);
                         if implied_speed_kmh.is_finite()
                             && implied_speed_kmh <= config.max_speed_kmh
                         {
@@ -324,6 +312,7 @@ fn interpolate_user_slice(
     (out_lats, out_lngs, out_times)
 }
 
+/// Concatenates the per-user results and records which user each row came from.
 fn flatten_per_user(
     per_user: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)>,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<usize>) {
@@ -342,22 +331,9 @@ fn flatten_per_user(
     (out_lats, out_lngs, out_times, out_user_indices)
 }
 
-fn is_valid_row(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    timestamps_s: &[f64],
-    valid_rows: Option<&[bool]>,
-    idx: usize,
-) -> bool {
-    valid_rows.is_none_or(|v| v[idx])
-        && latitudes[idx].is_finite()
-        && longitudes[idx].is_finite()
-        && timestamps_s[idx].is_finite()
-}
-
-/// Batched, indexed entry point (one call covers every user, rows addressed
-/// through `sorted_indices`/`ends`). Handles nulls natively: invalid rows are
-/// excluded before gap detection, per Rule 2.
+/// Gap filling for every user, reading rows through `sorted_indices` / `ends`.
+///
+/// Null and non-finite rows are dropped before gaps are detected.
 pub fn interpolate_trajectory_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -367,39 +343,31 @@ pub fn interpolate_trajectory_indexed_impl(
     valid_rows: Option<&[bool]>,
     config: &InterpolationConfig,
 ) -> InterpolationResult {
-    crate::utils::validate_indexed_coord_ends(latitudes, longitudes, sorted_indices, ends)?;
-    if timestamps_s.len() != latitudes.len() {
-        return Err(
-            "latitudes, longitudes, and timestamps_s must have the same length".to_string(),
-        );
-    }
+    validate_indexed_coord_ends(latitudes, longitudes, sorted_indices, ends)?;
+    validate_times_len(latitudes, timestamps_s)?;
 
     let per_user: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = (0..ends.len())
         .into_par_iter()
         .map(|i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
-            let mut lats = Vec::with_capacity(end - start);
-            let mut lngs = Vec::with_capacity(end - start);
-            let mut times = Vec::with_capacity(end - start);
-            for &idx_u32 in &sorted_indices[start..end] {
-                let idx = idx_u32;
-                if is_valid_row(latitudes, longitudes, timestamps_s, valid_rows, idx) {
-                    lats.push(latitudes[idx]);
-                    lngs.push(longitudes[idx]);
-                    times.push(timestamps_s[idx]);
-                }
-            }
+            let points = gather_valid_points(
+                latitudes,
+                longitudes,
+                timestamps_s,
+                &sorted_indices[user_range(ends, i)],
+                valid_rows,
+            );
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(config.seed.wrapping_add(i as u64));
-            interpolate_user_slice(&lats, &lngs, &times, config, &mut rng)
+            interpolate_user_slice(&points.lats, &points.lngs, &points.times, config, &mut rng)
         })
         .collect();
 
     Ok(flatten_per_user(per_user))
 }
 
-/// Batched, presorted-contiguous-ranges entry point. Assumes pre-cleaned
-/// input (the `presorted=True` escape hatch); no null handling.
+/// [`interpolate_trajectory_indexed_impl`] for rows already grouped by user and sorted by
+/// time.
+///
+/// No null handling: the columns must be clean.
 pub fn interpolate_trajectory_presorted_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -408,22 +376,17 @@ pub fn interpolate_trajectory_presorted_impl(
     config: &InterpolationConfig,
 ) -> InterpolationResult {
     validate_coord_ends(latitudes, longitudes, ends)?;
-    if timestamps_s.len() != latitudes.len() {
-        return Err(
-            "latitudes, longitudes, and timestamps_s must have the same length".to_string(),
-        );
-    }
+    validate_times_len(latitudes, timestamps_s)?;
 
     let per_user: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = (0..ends.len())
         .into_par_iter()
         .map(|i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
+            let rows = user_range(ends, i);
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(config.seed.wrapping_add(i as u64));
             interpolate_user_slice(
-                &latitudes[start..end],
-                &longitudes[start..end],
-                &timestamps_s[start..end],
+                &latitudes[rows.clone()],
+                &longitudes[rows.clone()],
+                &timestamps_s[rows],
                 config,
                 &mut rng,
             )

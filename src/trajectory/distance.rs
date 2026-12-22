@@ -1,17 +1,13 @@
-//! Trajectory-pair similarity/distance metrics.
+//! Shape comparison between two trajectories (`fastmob.trajectory.trajectory_distance`).
 //!
-//! `fastmob.trajectory.trajectory_distance` compares exactly two whole
-//! point-sequences (no per-user grouping/batching: these algorithms are
-//! inherently defined between two sequences, not aggregated over many
-//! users). All four share the same
-//! `Result<f64, String>` shape and reuse [`haversine_km`] as the
-//! point-distance metric, matching every other fastmob measure's geographic-
-//! distance convention.
+//! Each metric compares exactly two point sequences, using Haversine distance in kilometres
+//! between points. DTW, Fréchet and LCSS take O(n*m) time and keep an n-by-m table in memory.
 
 use rayon::prelude::*;
 
 use crate::utils::haversine::haversine_km;
 
+/// Checks that each sequence has matching columns and at least one point.
 fn validate_two_sequences(
     lats_a: &[f64],
     lngs_a: &[f64],
@@ -30,13 +26,9 @@ fn validate_two_sequences(
     Ok(())
 }
 
-#[inline]
-fn point_distance_km(lat_a: f64, lng_a: f64, lat_b: f64, lng_b: f64) -> f64 {
-    haversine_km(lat_a, lng_a, lat_b, lng_b)
-}
-
-// TODO(cleanup): DTW/Frechet allocate full O(n*m) matrices; rolling rows would cut memory (the O(n*m) time is inherent).
-/// Dynamic Time Warping distance (km), classic O(n*m) DP.
+/// Dynamic Time Warping distance in kilometres.
+///
+/// The cheapest total point-to-point distance over all order-preserving matchings.
 pub fn dtw_distance_impl(
     lats_a: &[f64],
     lngs_a: &[f64],
@@ -49,8 +41,7 @@ pub fn dtw_distance_impl(
     dp[0][0] = 0.0;
     for i in 1..=n {
         for j in 1..=m {
-            let cost =
-                point_distance_km(lats_a[i - 1], lngs_a[i - 1], lats_b[j - 1], lngs_b[j - 1]);
+            let cost = haversine_km(lats_a[i - 1], lngs_a[i - 1], lats_b[j - 1], lngs_b[j - 1]);
             let best_prev = dp[i - 1][j].min(dp[i][j - 1]).min(dp[i - 1][j - 1]);
             dp[i][j] = cost + best_prev;
         }
@@ -58,8 +49,8 @@ pub fn dtw_distance_impl(
     Ok(dp[n][m])
 }
 
-/// Discrete Fréchet distance (km), bottom-up DP (iterative to avoid
-/// recursion-depth issues on long trajectories).
+/// Discrete Fréchet distance in kilometres: the smallest possible "longest leash" between two
+/// walkers that only move forward along their own trajectory.
 pub fn frechet_distance_impl(
     lats_a: &[f64],
     lngs_a: &[f64],
@@ -71,7 +62,7 @@ pub fn frechet_distance_impl(
     let mut ca = vec![vec![0.0_f64; m]; n];
     for i in 0..n {
         for j in 0..m {
-            let d = point_distance_km(lats_a[i], lngs_a[i], lats_b[j], lngs_b[j]);
+            let d = haversine_km(lats_a[i], lngs_a[i], lats_b[j], lngs_b[j]);
             ca[i][j] = if i == 0 && j == 0 {
                 d
             } else if i == 0 {
@@ -86,10 +77,8 @@ pub fn frechet_distance_impl(
     Ok(ca[n - 1][m - 1])
 }
 
-/// Directed Hausdorff distance (km): for each point in `from`, the distance
-/// to its nearest neighbor in `to`, then the max over `from`. Parallelized
-/// over the outer (`from`) sequence -- the O(n*m) structure benefits from
-/// rayon here, unlike the sequential DP metrics above.
+/// The largest distance from a point of `from` to its nearest point of `to`, in kilometres.
+/// The points of `from` are processed in parallel.
 fn directed_hausdorff_km(
     from_lats: &[f64],
     from_lngs: &[f64],
@@ -103,14 +92,13 @@ fn directed_hausdorff_km(
             to_lats
                 .iter()
                 .zip(to_lngs.iter())
-                .map(|(&lat_b, &lng_b)| point_distance_km(lat_a, lng_a, lat_b, lng_b))
+                .map(|(&lat_b, &lng_b)| haversine_km(lat_a, lng_a, lat_b, lng_b))
                 .fold(f64::INFINITY, f64::min)
         })
         .reduce(|| 0.0_f64, f64::max)
 }
 
-/// Symmetric (undirected) Hausdorff distance (km): the max of the two
-/// directed distances.
+/// Hausdorff distance in kilometres: the larger of the two directed distances.
 pub fn hausdorff_distance_impl(
     lats_a: &[f64],
     lngs_a: &[f64],
@@ -123,10 +111,11 @@ pub fn hausdorff_distance_impl(
     Ok(a_to_b.max(b_to_a))
 }
 
-/// Longest Common Subsequence spatial similarity (Vlachos et al. 2002):
-/// unlike the other three metrics, this returns a **similarity** in `[0, 1]`
-/// (1.0 = identical shape), not a distance -- two points "match" when their
-/// haversine distance is within `epsilon_km`.
+/// Longest Common Subsequence similarity (Vlachos et al., 2002).
+///
+/// Unlike the other metrics this is a **similarity** in `[0, 1]`, 1 meaning the same shape.
+/// Two points match when they are within `epsilon_km`; the match count is divided by the length
+/// of the shorter sequence.
 pub fn lcss_similarity_impl(
     lats_a: &[f64],
     lngs_a: &[f64],
@@ -143,7 +132,7 @@ pub fn lcss_similarity_impl(
     let mut dp = vec![vec![0usize; m + 1]; n + 1];
     for i in 1..=n {
         for j in 1..=m {
-            let d = point_distance_km(lats_a[i - 1], lngs_a[i - 1], lats_b[j - 1], lngs_b[j - 1]);
+            let d = haversine_km(lats_a[i - 1], lngs_a[i - 1], lats_b[j - 1], lngs_b[j - 1]);
             dp[i][j] = if d <= epsilon_km {
                 dp[i - 1][j - 1] + 1
             } else {
