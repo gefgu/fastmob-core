@@ -5,6 +5,7 @@
 //! count how many users are consistent with it; the risk of the target is `1 / count`, maximised
 //! over the combinations. Locations are compared as H3 cells, not raw coordinates.
 
+use std::cmp::Reverse;
 use std::hash::Hash;
 
 use h3o::{CellIndex, LatLng};
@@ -108,8 +109,13 @@ pub enum AttackKind {
     Probability,
     /// Some locations with their visit counts relative to the most visited of them.
     Proportion,
-    /// The two least visited locations (one if there is only one), despite the name. This is
-    /// what scikit-mobility's home and work attack does.
+    /// The two most visited locations (one if there is only one), standing in for home and work.
+    /// The kernel does not detect home or work from visit times: callers that do can restrict
+    /// each user's rows to the two detected places. Equally visited locations are ranked by H3
+    /// cell centre, smallest latitude then longitude.
+    ///
+    /// A candidate matches if both of the target's locations are among their own two.
+    /// scikit-mobility takes the two *least* visited locations instead.
     HomeWork,
 }
 
@@ -238,9 +244,12 @@ fn sorted_location_counts(obs: &[Obs]) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// The first two entries of [`sorted_location_counts`].
+/// The two most visited `(cell, visit count)`, ties going to the smallest cell centre.
 fn top_two_metric_values(obs: &[Obs]) -> Vec<MetricObs> {
-    sorted_location_counts(obs)
+    let mut counts = sorted_location_counts(obs);
+    // Stable, so equal counts keep their cell-centre order.
+    counts.sort_by_key(|&(_, count)| Reverse(count));
+    counts
         .into_iter()
         .take(2)
         .map(|(location, count)| MetricObs {
@@ -779,5 +788,65 @@ mod tests {
         .unwrap();
 
         assert!(result.user_indices.is_empty());
+    }
+
+    /// One row per visit at these points, H3 cells computed at resolution 9.
+    fn home_work_risks(users: &[&[(f64, f64)]]) -> Vec<f64> {
+        let lats: Vec<f64> = users.iter().flat_map(|u| u.iter().map(|p| p.0)).collect();
+        let lngs: Vec<f64> = users.iter().flat_map(|u| u.iter().map(|p| p.1)).collect();
+        let cells = crate::preprocessing::h3::batch_latlng_to_cells(
+            &lats,
+            &lngs,
+            h3o::Resolution::Nine,
+            None,
+        );
+        let ends: Vec<usize> = users
+            .iter()
+            .scan(0, |end, u| {
+                *end += u.len();
+                Some(*end)
+            })
+            .collect();
+        let targets: Vec<usize> = (0..users.len()).collect();
+        privacy_assess_risk_impl(
+            &lats,
+            &lngs,
+            None,
+            None,
+            &ends,
+            &targets,
+            AttackKind::HomeWork,
+            1,
+            0.0,
+            false,
+            None,
+            &cells,
+        )
+        .unwrap()
+        .risks
+    }
+
+    #[test]
+    fn home_work_uses_the_two_most_visited_locations() {
+        let (home, work) = ((48.80, 2.30), (48.90, 2.40));
+        let (rare_a, rare_b) = ((10.0, 10.0), (20.0, 20.0));
+        // Users 0 and 1 share their two most visited places and differ in the rare ones; user 2
+        // shares only the rare places with user 0.
+        let risks = home_work_risks(&[
+            &[home, home, home, work, work, rare_a],
+            &[home, home, home, work, work, rare_b],
+            &[rare_b, rare_b, rare_b, (30.0, 30.0), (30.0, 30.0), rare_a],
+        ]);
+        assert_eq!(risks, vec![0.5, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn home_work_ties_go_to_the_smallest_cell_centre() {
+        let (south, middle, north) = ((10.0, 10.0), (20.0, 20.0), (30.0, 30.0));
+        // All three places are visited once, so the two southernmost count, whatever the order.
+        let risks = home_work_risks(&[&[north, middle, south], &[south, middle]]);
+        assert_eq!(risks, vec![0.5, 0.5]);
+        let risks = home_work_risks(&[&[north, middle, south], &[middle, north]]);
+        assert_eq!(risks, vec![1.0, 1.0]);
     }
 }
