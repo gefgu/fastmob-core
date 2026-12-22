@@ -1,5 +1,9 @@
+//! Statistics over activity labels, given as codes `0..n_activities`.
+
+use crate::constants::MINUTES_PER_DAY;
 use crate::utils::validate_indexed_ends;
 
+/// Number of rows of each activity.
 pub fn activity_counts(codes: &[u32], n_activities: usize) -> Result<Vec<u64>, String> {
     let mut counts = vec![0u64; n_activities];
     for &code in codes {
@@ -12,6 +16,8 @@ pub fn activity_counts(codes: &[u32], n_activities: usize) -> Result<Vec<u64>, S
     Ok(counts)
 }
 
+/// How often each activity follows another within a user, as an `n_activities²` row-major
+/// matrix (row: from, column: to).
 pub fn activity_transition_counts(
     codes: &[u32],
     indices: &[usize],
@@ -37,6 +43,11 @@ pub fn activity_transition_counts(
     Ok(counts)
 }
 
+/// Share (in percent) of each activity in every time-of-day bin.
+///
+/// `start_minutes` and `end_minutes` are minutes after midnight, both inclusive; an end before
+/// the start wraps past midnight. Returns an `n_activities x bins` row-major matrix, NaN in bins
+/// with no activity.
 pub fn daily_activity_percentages(
     codes: &[u32],
     start_minutes: &[i64],
@@ -51,11 +62,12 @@ pub fn daily_activity_percentages(
     {
         return Err("activity, time, and validity arrays must have equal length".to_string());
     }
-    if bin_size_minutes == 0 || 1440 % bin_size_minutes != 0 {
+    if bin_size_minutes == 0 || !MINUTES_PER_DAY.is_multiple_of(bin_size_minutes) {
         return Err("bin_size_minutes must be a positive divisor of 1440".to_string());
     }
 
-    let n_bins = 1440 / bin_size_minutes;
+    let n_bins = MINUTES_PER_DAY / bin_size_minutes;
+    let last_minute = MINUTES_PER_DAY as i64 - 1;
     let mut counts = vec![0u64; n_activities.saturating_mul(n_bins)];
     for row in 0..codes.len() {
         if !valid_rows[row] {
@@ -65,8 +77,8 @@ pub fn daily_activity_percentages(
         if activity >= n_activities {
             return Err("activity code is out of range".to_string());
         }
-        let start_minute = start_minutes[row].clamp(0, 1439) as usize;
-        let end_minute = end_minutes[row].clamp(0, 1439) as usize;
+        let start_minute = start_minutes[row].clamp(0, last_minute) as usize;
+        let end_minute = end_minutes[row].clamp(0, last_minute) as usize;
         let start_bin = start_minute / bin_size_minutes;
         let end_bin = end_minute / bin_size_minutes;
         let offset = activity * n_bins;

@@ -1,11 +1,19 @@
+//! Jump lengths: the distances between consecutive points of a user.
+//!
+//! Batch results are `(value_starts, value_ends, values)`: user `i` owns
+//! `values[value_starts[i]..value_ends[i]]`.
+
 use rayon::prelude::*;
 use std::time::Instant;
 
+use super::{fill_per_user, flatten_per_user};
 use crate::utils::haversine::{adjacent_haversine_distances_into_km, haversine_km};
+use crate::utils::helpers::is_valid_point;
 use crate::utils::{ranges_from_ends, validate_coord_ranges, validate_indexed_coord_ends_u64};
 
 type JumpLengthsPresortedResult = Result<(Vec<usize>, Vec<usize>, Vec<f64>), String>;
 
+/// Writes the jump lengths in km of rows `start..end` into `out`, one fewer than the rows.
 pub fn write_jump_lengths_presorted_range(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -20,6 +28,11 @@ pub fn write_jump_lengths_presorted_range(
     adjacent_haversine_distances_into_km(latitudes, longitudes, start, end, out);
 }
 
+/// Jump lengths in km of the rows `indices[start..end]`, skipping invalid points.
+///
+/// # Panics
+///
+/// If the range or a row index is out of bounds.
 pub fn jump_lengths_for_indexed_range(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -33,10 +46,7 @@ pub fn jump_lengths_for_indexed_range(
     let mut valid = Vec::with_capacity(end.saturating_sub(start));
     for &idx in &indices[start..end] {
         let row = usize::try_from(idx).expect("row index must fit usize");
-        if valid_rows.is_none_or(|v| v[row])
-            && latitudes[row].is_finite()
-            && longitudes[row].is_finite()
-        {
+        if is_valid_point(latitudes, longitudes, valid_rows, row) {
             valid.push((latitudes[row], longitudes[row]));
         }
     }
@@ -51,6 +61,7 @@ pub fn jump_lengths_for_indexed_range(
         .collect()
 }
 
+/// Where each range's jumps go in the flat output.
 fn jump_offsets_for_ranges(ranges: &[(usize, usize)]) -> (Vec<usize>, Vec<usize>) {
     let mut starts = Vec::with_capacity(ranges.len());
     let mut ends = Vec::with_capacity(ranges.len());
@@ -63,6 +74,7 @@ fn jump_offsets_for_ranges(ranges: &[(usize, usize)]) -> (Vec<usize>, Vec<usize>
     (starts, ends)
 }
 
+/// Jump lengths of every user given cumulative `ends`. Coordinates must be finite.
 pub fn jump_lengths_presorted_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -71,25 +83,16 @@ pub fn jump_lengths_presorted_impl(
     let ranges = ranges_from_ends(ends)?;
     validate_coord_ranges(latitudes, longitudes, &ranges)?;
     let (value_starts, value_ends) = jump_offsets_for_ranges(&ranges);
-    let mut values = vec![0.0; value_ends.last().copied().unwrap_or(0)];
-    let mut rest = values.as_mut_slice();
-    let mut chunks = Vec::with_capacity(ranges.len());
-    for (&start, &end) in value_starts.iter().zip(&value_ends) {
-        let len = end - start;
-        let (chunk, next) = rest.split_at_mut(len);
-        chunks.push(chunk);
-        rest = next;
-    }
-
-    chunks
-        .into_par_iter()
-        .zip(ranges.par_iter())
-        .for_each(|(chunk, &(start, end))| {
-            write_jump_lengths_presorted_range(latitudes, longitudes, start, end, chunk);
-        });
+    let values = fill_per_user(&value_ends, |i, chunk| {
+        let (start, end) = ranges[i];
+        write_jump_lengths_presorted_range(latitudes, longitudes, start, end, chunk);
+    });
     Ok((value_starts, value_ends, values))
 }
 
+/// [`jump_lengths_presorted_impl`] through `indices`, skipping invalid points.
+///
+/// Set `FASTMOB_PROFILE_JUMP_LENGTHS` to print stage timings.
 pub fn jump_lengths_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -130,15 +133,7 @@ pub fn jump_lengths_indexed_impl(
     }
 
     let flatten_started = Instant::now();
-    let mut value_starts = Vec::with_capacity(grouped_values.len());
-    let mut value_ends = Vec::with_capacity(grouped_values.len());
-    let total_len: usize = grouped_values.iter().map(Vec::len).sum();
-    let mut values = Vec::with_capacity(total_len);
-    for mut group in grouped_values {
-        value_starts.push(values.len());
-        values.append(&mut group);
-        value_ends.push(values.len());
-    }
+    let flattened = flatten_per_user(grouped_values);
 
     if profile {
         eprintln!(
@@ -147,9 +142,10 @@ pub fn jump_lengths_indexed_impl(
             total_started.elapsed().as_secs_f64()
         );
     }
-    Ok((value_starts, value_ends, values))
+    Ok(flattened)
 }
 
+/// Jump lengths in km of a single trajectory. Coordinates must be finite.
 pub fn jump_lengths_km(latitudes: Vec<f64>, longitudes: Vec<f64>) -> Result<Vec<f64>, String> {
     if latitudes.len() != longitudes.len() {
         return Err("latitudes and longitudes must have the same length".to_string());

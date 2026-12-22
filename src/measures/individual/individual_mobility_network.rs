@@ -1,10 +1,16 @@
+//! Individual mobility network: per user, a directed graph of the moves between locations,
+//! each edge weighted by the number of trips.
+
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
+use crate::utils::helpers::{is_valid_point, user_range};
 use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 
+/// One row per edge: `(lat_origins, lng_origins, lat_dests, lng_dests, n_trips, user_indices)`.
 type MobilityNetworkData = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<u64>, Vec<usize>);
 
+/// Coordinate bits of an edge's two ends.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct EdgeKey {
     lat_origin: u64,
@@ -21,15 +27,7 @@ struct Edge {
     count: u64,
 }
 
-fn is_valid_row(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    valid_rows: Option<&[bool]>,
-    idx: usize,
-) -> bool {
-    valid_rows.is_none_or(|v| v[idx]) && latitudes[idx].is_finite() && longitudes[idx].is_finite()
-}
-
+/// Counts one trip, keeping edges in order of first appearance.
 fn push_transition(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -65,56 +63,23 @@ fn push_transition(
     });
 }
 
-fn network_for_indexed_range(
+/// The edges of one user, whose `rows` are in time order. Null and non-finite rows are skipped:
+/// the move goes from the previous usable row to the next.
+fn network_for_rows(
     latitudes: &[f64],
     longitudes: &[f64],
-    indices: &[usize],
-    start: usize,
-    end: usize,
+    row_count: usize,
+    rows: impl Iterator<Item = usize>,
     self_loops: bool,
     valid_rows: Option<&[bool]>,
 ) -> Vec<Edge> {
     let mut edges = Vec::new();
     let mut positions: FxHashMap<EdgeKey, usize> =
-        FxHashMap::with_capacity_and_hasher(end.saturating_sub(start), Default::default());
+        FxHashMap::with_capacity_and_hasher(row_count, Default::default());
     let mut previous_valid: Option<usize> = None;
 
-    for &idx in &indices[start..end] {
-        if !is_valid_row(latitudes, longitudes, valid_rows, idx) {
-            continue;
-        }
-        if let Some(prev_idx) = previous_valid {
-            push_transition(
-                latitudes,
-                longitudes,
-                self_loops,
-                prev_idx,
-                idx,
-                &mut edges,
-                &mut positions,
-            );
-        }
-        previous_valid = Some(idx);
-    }
-
-    edges
-}
-
-fn network_for_presorted_range(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    start: usize,
-    end: usize,
-    self_loops: bool,
-    valid_rows: Option<&[bool]>,
-) -> Vec<Edge> {
-    let mut edges = Vec::new();
-    let mut positions: FxHashMap<EdgeKey, usize> =
-        FxHashMap::with_capacity_and_hasher(end.saturating_sub(start), Default::default());
-    let mut previous_valid: Option<usize> = None;
-
-    for idx in start..end {
-        if !is_valid_row(latitudes, longitudes, valid_rows, idx) {
+    for idx in rows {
+        if !is_valid_point(latitudes, longitudes, valid_rows, idx) {
             continue;
         }
         if let Some(prev_idx) = previous_valid {
@@ -164,6 +129,7 @@ fn flatten_user_edges(per_user: Vec<Vec<Edge>>) -> MobilityNetworkData {
     )
 }
 
+/// Networks of all users of indexed input. Self-loops are kept only with `self_loops`.
 pub fn individual_mobility_network_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -182,10 +148,14 @@ pub fn individual_mobility_network_indexed_impl(
     let per_user = (0..ends.len())
         .into_par_iter()
         .map(|i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
-            network_for_indexed_range(
-                latitudes, longitudes, indices, start, end, self_loops, valid_rows,
+            let rows = &indices[user_range(ends, i)];
+            network_for_rows(
+                latitudes,
+                longitudes,
+                rows.len(),
+                rows.iter().copied(),
+                self_loops,
+                valid_rows,
             )
         })
         .collect();
@@ -193,6 +163,7 @@ pub fn individual_mobility_network_indexed_impl(
     Ok(flatten_user_edges(per_user))
 }
 
+/// [`individual_mobility_network_indexed_impl`] for presorted input.
 pub fn individual_mobility_network_presorted_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -210,9 +181,15 @@ pub fn individual_mobility_network_presorted_impl(
     let per_user = (0..ends.len())
         .into_par_iter()
         .map(|i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
-            network_for_presorted_range(latitudes, longitudes, start, end, self_loops, valid_rows)
+            let rows = user_range(ends, i);
+            network_for_rows(
+                latitudes,
+                longitudes,
+                rows.len(),
+                rows,
+                self_loops,
+                valid_rows,
+            )
         })
         .collect();
 

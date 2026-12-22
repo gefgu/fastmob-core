@@ -1,3 +1,6 @@
+//! Diversity of a location sequence: the share of its substrings that are distinct. Repetitive
+//! movement gives a low value.
+
 use rayon::prelude::*;
 
 use crate::utils::validate_ranges;
@@ -70,11 +73,9 @@ fn kasai_lcp(seq: &[u32], sa: &[usize]) -> Vec<usize> {
     lcp
 }
 
-/// Suffix-array entropy: ratio of distinct substrings to total substrings.
+/// Distinct substrings over all `n(n + 1) / 2` substrings; 0 for fewer than two elements.
 ///
-/// Distinct substring count follows the standard suffix-array + LCP formula:
-/// `sum((n - sa[i]) - lcp[i])`, matching `pydivsufsort`'s `divsufsort`/`kasai`
-/// convention (`lcp[0] == 0`).
+/// Each suffix adds `n - sa[i]` substrings, of which `lcp[i]` were already counted.
 fn suffix_array_diversity(sequence: &[u32]) -> f64 {
     let n = sequence.len();
     if n <= 1 {
@@ -90,6 +91,7 @@ fn suffix_array_diversity(sequence: &[u32]) -> f64 {
     distinct_substrings as f64 / total_substrings as f64
 }
 
+/// Diversity of each `(start, end)` slice of `location_ids`.
 pub fn diversity_users(
     location_ids: Vec<u32>,
     ranges: Vec<(usize, usize)>,

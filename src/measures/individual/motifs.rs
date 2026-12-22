@@ -1,3 +1,20 @@
+//! Daily mobility motifs (Schneider et al., 2013): the shape of each user's daily trip graph.
+//!
+//! A node is a distinct `(location, purpose)`. For each user:
+//!
+//! 1. Pick the primary home.
+//! 2. Split the rows, which must be in time order, into UTC days by start time.
+//! 3. Build each day's node sequence. It starts where the previous day ended if that was the
+//!    primary home, left before 03:00 or during 23:00, and otherwise at the primary home.
+//!    Repeats are dropped. If it does not end at a home, it is closed with the next day's first
+//!    visit (a home started before 03:00) or with the primary home.
+//! 4. Turn consecutive nodes into edges and canonicalise the graph, so days with the same shape
+//!    get the same id.
+//!
+//! The id is `(node_count << 36) | adjacency_bits`, or -1 for more than 6 nodes. Results are
+//! `(user_indices, date_ids, motif_ids)`, `date_id` being days since the Unix epoch. Set
+//! `FASTMOB_PROFILE_MOTIFS` to print timing.
+
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -17,25 +34,22 @@ struct DailyMotifResult {
     motif_id: i64,
 }
 
+/// A node of the daily graph.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct NodeCode {
     location: u32,
     purpose: u16,
 }
 
+/// Buffers reused across the users handled by one thread.
 #[derive(Default)]
 struct Scratch {
     cleaned: Vec<NodeCode>,
     motif_cache: FxHashMap<(u8, u64), i64>,
 }
 
-/// Where a row's purpose code comes from: either a flat array (one value
-/// per visit row -- used by the standalone `daily_motifs` API, where the
-/// caller already supplies a purpose column), or a small
-/// `(user_idx, location_code) -> purpose_code` lookup built once from a
-/// separate Locations-grain table (used by the Staypoints/Locations
-/// hierarchy integration), read only, shared across `rayon` threads with no
-/// locking needed.
+/// Where a row's purpose code comes from: a column, or a `(user_idx, location_code)` table with
+/// a code for locations missing from it.
 enum PurposeSource<'a> {
     Flat(&'a [u16]),
     Lookup {
@@ -44,6 +58,7 @@ enum PurposeSource<'a> {
     },
 }
 
+/// The input columns, one value per visit.
 struct MotifColumns<'a> {
     location_codes: &'a [u32],
     purpose_source: PurposeSource<'a>,
@@ -107,11 +122,13 @@ fn hour_from_timestamp(timestamp_us: i64) -> u8 {
     (timestamp_us.rem_euclid(MICROS_PER_DAY) / MICROS_PER_HOUR) as u8
 }
 
+/// The row at `position`, through `indices` if there are any.
 #[inline]
 fn ordered_row(indices: Option<&[usize]>, position: usize) -> usize {
     indices.map_or(position, |values| values[position])
 }
 
+/// Advances `v` to the next permutation in lexicographic order; `false` after the last one.
 fn next_permutation(v: &mut [usize]) -> bool {
     let n = v.len();
     if n < 2 {
@@ -136,14 +153,10 @@ fn next_permutation(v: &mut [usize]) -> bool {
     true
 }
 
+/// The bit of cell `(i, j)` in an `n x n` adjacency matrix packed row-major into a `u64`.
 #[inline]
 fn cell_bit(n: usize, i: usize, j: usize) -> u64 {
     1u64 << (n * n - 1 - (i * n + j))
-}
-
-#[inline]
-fn is_home_code(code: NodeCode, home_purpose_code: u16) -> bool {
-    code.purpose == home_purpose_code
 }
 
 fn edges_to_mask(n: usize, edges: &[(u32, u32)]) -> u64 {
@@ -154,6 +167,8 @@ fn edges_to_mask(n: usize, edges: &[(u32, u32)]) -> u64 {
     adj
 }
 
+/// Canonical id of a graph of at most 6 nodes: the largest matrix over all relabellings that keep
+/// node 0 (home) in place, plus the node count.
 fn canonical_adjacency_mask(n: usize, adj: u64) -> i64 {
     if n == 0 {
         return 0;
@@ -180,6 +195,11 @@ fn canonical_adjacency_mask(n: usize, adj: u64) -> i64 {
     ((n as i64) << 36) | best as i64
 }
 
+/// Canonical id of a directed graph whose node 0 is home; errors above 6 nodes.
+///
+/// # Panics
+///
+/// May panic if an edge names a node outside `0..n_nodes`.
 pub fn canonical_adjacency_form_internal(
     n_nodes: usize,
     edges: &[(u32, u32)],
@@ -193,10 +213,13 @@ pub fn canonical_adjacency_form_internal(
     ))
 }
 
+/// [`canonical_adjacency_form_internal`] taking owned edges.
 pub fn canonical_adjacency_form(n_nodes: u32, edges: Vec<(u32, u32)>) -> Result<i64, String> {
     canonical_adjacency_form_internal(n_nodes as usize, &edges)
 }
 
+/// The home-purpose node with the most time in visits starting between 22:00 and 06:00, or the
+/// most visited home-purpose node if there are no such visits. `None` without home visits.
 fn compute_primary_home(
     user_idx: usize,
     columns: &MotifColumns<'_>,
@@ -235,6 +258,7 @@ fn compute_primary_home(
         .map(|(code, _)| code)
 }
 
+/// Was the previous visit a stay at the primary home that lasted into the night?
 #[inline]
 fn previous_primary_home_bleeds_into_today(
     user_idx: usize,
@@ -246,6 +270,7 @@ fn previous_primary_home_bleeds_into_today(
         && (columns.end_hour(row) < 3 || columns.end_hour(row) == 23)
 }
 
+/// Steps 3 and 4 of the module docs for the rows of one day.
 #[allow(clippy::too_many_arguments)]
 fn compute_day(
     user_idx: usize,
@@ -272,7 +297,7 @@ fn compute_day(
     }
 
     let last_code = *scratch.cleaned.last().expect("sequence is never empty");
-    if !is_home_code(last_code, columns.home_purpose_code) {
+    if last_code.purpose != columns.home_purpose_code {
         let closure = next_day_first_node.unwrap_or(primary_home);
         if scratch.cleaned.last().copied() != Some(closure) {
             scratch.cleaned.push(closure);
@@ -321,6 +346,7 @@ fn compute_day(
     }
 }
 
+/// The motif of every day of one user; empty if the user has no home.
 fn process_user(
     user_idx: usize,
     columns: &MotifColumns<'_>,
@@ -372,20 +398,18 @@ fn process_user(
     results
 }
 
+/// Checks that all per-row columns have the same length.
 fn validate_columns(columns: &MotifColumns<'_>) -> Result<(), String> {
     let n = columns.location_codes.len();
     let purpose_len_ok = match &columns.purpose_source {
         PurposeSource::Flat(codes) => codes.len() == n,
-        // A lookup table's size has no length relationship to `n` -- nothing to check.
         PurposeSource::Lookup { .. } => true,
     };
     if !purpose_len_ok
         || columns.start_timestamps_us.len() != n
         || columns.end_timestamps_us.len() != n
+        || columns.durations.is_some_and(|values| values.len() != n)
     {
-        return Err("All input column vectors must have the same length".to_string());
-    }
-    if columns.durations.is_some_and(|values| values.len() != n) {
         return Err("All input column vectors must have the same length".to_string());
     }
     Ok(())
@@ -400,13 +424,11 @@ fn compute_daily_motifs_impl(
     let n = columns.location_codes.len();
     if let Some(indices) = indices {
         validate_indexed_ends(n, indices, ends)?;
-    } else {
-        let ranges = ranges_from_ends(ends)?;
-        if ranges.last().is_some_and(|&(_, end)| end > n) {
-            return Err("range end must be within input array bounds".to_string());
-        }
     }
     let ranges = ranges_from_ends(ends)?;
+    if indices.is_none() && ranges.last().is_some_and(|&(_, end)| end > n) {
+        return Err("range end must be within input array bounds".to_string());
+    }
     let started = Instant::now();
     let grouped: Vec<Vec<DailyMotifResult>> = ranges
         .par_iter()
@@ -438,6 +460,7 @@ fn compute_daily_motifs_impl(
     Ok((out_users, out_dates, out_motifs))
 }
 
+/// Daily motifs of users whose rows are `indices[ends[u - 1]..ends[u]]`.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_daily_motifs_indexed(
     location_codes: &[u32],
@@ -463,6 +486,7 @@ pub fn compute_daily_motifs_indexed(
     )
 }
 
+/// [`compute_daily_motifs_indexed`] for presorted rows.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_daily_motifs_presorted(
     location_codes: &[u32],
@@ -487,13 +511,8 @@ pub fn compute_daily_motifs_presorted(
     )
 }
 
-/// Rust-level-join sibling of [`compute_daily_motifs_indexed`]: instead of a
-/// flat, pre-joined `purpose_codes` array, takes a small
-/// `(user_idx, location_code) -> purpose_code` lookup built from a separate
-/// Locations-grain table, resolving each row's purpose lazily during the
-/// per-user scan. A lookup miss (e.g. a staypoint whose location fell below
-/// a clustering threshold) resolves to `unmatched_purpose_code`, matching
-/// the same never-error null-purpose convention as the flat path.
+/// [`compute_daily_motifs_indexed`] with purposes looked up in a `(user_idx, location_code)`
+/// table; rows missing from it get `unmatched_purpose_code`.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_daily_motifs_indexed_joined(
     location_codes: &[u32],
@@ -523,8 +542,7 @@ pub fn compute_daily_motifs_indexed_joined(
     )
 }
 
-/// Rust-level-join sibling of [`compute_daily_motifs_presorted`]. See
-/// [`compute_daily_motifs_indexed_joined`].
+/// [`compute_daily_motifs_indexed_joined`] for presorted rows.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_daily_motifs_presorted_joined(
     location_codes: &[u32],

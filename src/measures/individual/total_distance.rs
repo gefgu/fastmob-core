@@ -1,8 +1,13 @@
+//! Distance travelled: the sum of the distances between consecutive points of a user.
+
 use rayon::prelude::*;
 
+use super::valid_points;
 use crate::utils::haversine::{adjacent_haversine_sum_km, haversine_km};
+use crate::utils::helpers::user_range;
 use crate::utils::{validate_coord_ends, validate_coord_ranges, validate_indexed_coord_ends};
 
+/// Distance travelled in km within each `(start, end)` range; 0 for fewer than two points.
 pub fn total_distance_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -23,6 +28,7 @@ pub fn total_distance_impl(
     Ok(results)
 }
 
+/// [`total_distance_impl`] for cumulative `ends`. Coordinates must be finite.
 pub fn total_distance_presorted_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -33,18 +39,22 @@ pub fn total_distance_presorted_impl(
     let results: Vec<f64> = (0..ends.len())
         .into_par_iter()
         .map(|i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
-            if end - start < 2 {
+            let rows = user_range(ends, i);
+            if rows.len() < 2 {
                 return 0.0;
             }
-            adjacent_haversine_sum_km(latitudes, longitudes, start, end)
+            adjacent_haversine_sum_km(latitudes, longitudes, rows.start, rows.end)
         })
         .collect();
 
     Ok(results)
 }
 
+/// [`total_distance_presorted_impl`] through `indices`, skipping invalid points.
+///
+/// # Panics
+///
+/// `valid_rows`, when given, must cover every coordinate row; its length is not checked.
 pub fn total_distance_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -57,17 +67,12 @@ pub fn total_distance_indexed_impl(
     let results: Vec<f64> = (0..ends.len())
         .into_par_iter()
         .map(|i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
-            let valid: Vec<usize> = indices[start..end]
-                .iter()
-                .copied()
-                .filter(|&idx| {
-                    valid_rows.is_none_or(|v| v[idx])
-                        && latitudes[idx].is_finite()
-                        && longitudes[idx].is_finite()
-                })
-                .collect();
+            let valid = valid_points(
+                latitudes,
+                longitudes,
+                valid_rows,
+                &indices[user_range(ends, i)],
+            );
             if valid.len() < 2 {
                 return 0.0;
             }

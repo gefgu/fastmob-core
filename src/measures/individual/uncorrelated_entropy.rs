@@ -1,8 +1,13 @@
+//! Temporal-uncorrelated entropy (Song et al., 2010): the Shannon entropy, in bits, of the
+//! share of visits each location receives, ignoring the order of the visits.
+
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
+use crate::utils::helpers::{is_valid_point, user_range};
 use crate::utils::validate_indexed_coord_ends;
 
+/// Entropy of each user. With `normalize`, divided by `log2` of the number of locations.
 pub fn uncorrelated_entropy_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -16,15 +21,11 @@ pub fn uncorrelated_entropy_indexed_impl(
     Ok((0..ends.len())
         .into_par_iter()
         .map(|i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
+            let rows = &indices[user_range(ends, i)];
             let mut counts: FxHashMap<(u64, u64), u64> =
-                FxHashMap::with_capacity_and_hasher(end.saturating_sub(start), Default::default());
-            for &idx in &indices[start..end] {
-                if valid_rows.is_none_or(|v| v[idx])
-                    && latitudes[idx].is_finite()
-                    && longitudes[idx].is_finite()
-                {
+                FxHashMap::with_capacity_and_hasher(rows.len(), Default::default());
+            for &idx in rows {
+                if is_valid_point(latitudes, longitudes, valid_rows, idx) {
                     let key = (latitudes[idx].to_bits(), longitudes[idx].to_bits());
                     *counts.entry(key).or_insert(0) += 1;
                 }
