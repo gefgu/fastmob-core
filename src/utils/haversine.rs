@@ -1,32 +1,39 @@
+//! Great-circle distances, bearings and a small local planar projection.
+//!
+//! Latitudes and longitudes are in degrees unless a name ends in `_rad`.
+
 use geo::{Distance, Haversine, Point};
 #[cfg(feature = "numkong")]
 use numkong::Haversine as NumKongHaversine;
 use rayon::prelude::*;
 
-/// Mean earth radius in kilometres (the IUGG value, 6371.0088 km), matching `geo`'s Haversine
-/// radius so every distance in the library (`haversine_km`, the gravity model, planar
-/// projections, radius of gyration) agrees. Use this instead of writing the number again.
+use crate::constants::SECONDS_PER_HOUR;
+
+/// Mean earth radius in kilometres (the IUGG value).
+///
+/// It matches the radius `geo` uses for Haversine, so every distance in the library agrees.
+/// Use this constant rather than writing the number again.
 pub const EARTH_RADIUS_KM: f64 = 6_371.008_8;
 
-#[cfg(feature = "numkong")]
-const GEO_HAVERSINE_RADIUS_M: f64 = 6_371_008.8;
+// NumKong's Haversine assumes a different earth radius; this factor converts its metres into
+// kilometres on the radius above.
 #[cfg(feature = "numkong")]
 const NUMKONG_HAVERSINE_RADIUS_M: f64 = 6_335_439.0;
 #[cfg(feature = "numkong")]
-const NUMKONG_TO_GEO_KM: f64 = GEO_HAVERSINE_RADIUS_M / NUMKONG_HAVERSINE_RADIUS_M / 1000.0;
+const NUMKONG_TO_GEO_KM: f64 = EARTH_RADIUS_KM * 1000.0 / NUMKONG_HAVERSINE_RADIUS_M / 1000.0;
 
+/// Great-circle distance between two points, in kilometres.
 pub fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let p1 = Point::new(lon1, lat1);
     let p2 = Point::new(lon2, lat2);
     Haversine.distance(p1, p2) / 1000.0
 }
 
-/// Elementwise Haversine distance (metres) between two same-length arrays of
-/// points, computed in parallel via rayon -- the network sub-module's
-/// unrelated-pair batch distance (nearest-candidate re-scoring, snap
-/// fallback, road-vs-straight-line comparison), as opposed to
-/// [`adjacent_haversine_distances_km`]'s consecutive-pair-within-one-trajectory
-/// shape.
+/// Distance in **metres** from point `i` of the first columns to point `i` of the second, in
+/// parallel.
+///
+/// Errors if the four columns differ in length. For distances between consecutive points of one
+/// trajectory, use [`adjacent_haversine_distances_km`].
 pub fn haversine_m_batch(
     lat1: &[f64],
     lng1: &[f64],
@@ -42,6 +49,9 @@ pub fn haversine_m_batch(
         .collect())
 }
 
+/// Distances in kilometres between consecutive points of rows `start..end`.
+///
+/// Returns `end - start - 1` values, or none if the range has fewer than two points.
 pub fn adjacent_haversine_distances_km(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -57,6 +67,10 @@ pub fn adjacent_haversine_distances_km(
     distances
 }
 
+/// [`adjacent_haversine_distances_km`] writing into `distances`, which must have length
+/// `end - start - 1`. Does nothing for fewer than two points.
+///
+/// Uses NumKong's SIMD Haversine when the `numkong` feature is on, and `geo` otherwise.
 pub fn adjacent_haversine_distances_into_km(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -93,9 +107,6 @@ pub fn adjacent_haversine_distances_into_km(
             .for_each(|distance| *distance *= NUMKONG_TO_GEO_KM);
     }
 
-    // Pure-Rust fallback (no numkong): compute each adjacent distance with the
-    // geo-backed single-pair haversine. Results are in the same geo radius as the
-    // scaled SIMD path above.
     #[cfg(not(feature = "numkong"))]
     for (idx, distance) in distances.iter_mut().enumerate() {
         *distance = haversine_km(
@@ -107,6 +118,7 @@ pub fn adjacent_haversine_distances_into_km(
     }
 }
 
+/// Path length of rows `start..end` in kilometres.
 pub fn adjacent_haversine_sum_km(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -118,6 +130,7 @@ pub fn adjacent_haversine_sum_km(
         .sum()
 }
 
+/// Longest step between consecutive points of rows `start..end`, in kilometres (0 if none).
 pub fn adjacent_haversine_max_km(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -129,15 +142,11 @@ pub fn adjacent_haversine_max_km(
         .fold(0.0f64, f64::max)
 }
 
-/// Project a slice of lat/lng points to local equirectangular planar
-/// kilometre coordinates around the slice's mean latitude.
+/// Projects points to a flat `(x_km, y_km)` plane (equirectangular, centred on their mean
+/// latitude). `x` grows eastward, `y` northward.
 ///
-/// Returns one `(x_km, y_km)` pair per input point, in input order. `x_km`
-/// grows eastward and `y_km` grows northward. The projection is only locally
-/// accurate (valid for a single user's trajectory extent, not global data),
-/// which is why algorithms that need real 2D vector geometry (Douglas-Peucker,
-/// MaxDistance, Chan-Chin, Imai-Iri) project per-user slices rather than a
-/// whole dataframe at once.
+/// Only accurate over a small extent, such as one user's trajectory. Used by the algorithms that
+/// need plane geometry (the line-simplification methods).
 pub fn project_local_planar_km(latitudes: &[f64], longitudes: &[f64]) -> Vec<(f64, f64)> {
     let n = latitudes.len();
     if n == 0 {
@@ -147,10 +156,9 @@ pub fn project_local_planar_km(latitudes: &[f64], longitudes: &[f64]) -> Vec<(f6
     project_local_planar_km_with_params(latitudes, longitudes, mean_lat_rad, cos_mean_lat)
 }
 
-/// Reference-latitude parameters for [`project_local_planar_km_with_params`] /
-/// [`unproject_local_planar_km`]: the mean latitude (radians) of a point slice
-/// and its cosine, shared by a projection/unprojection round-trip so both
-/// directions agree on the same local tangent plane.
+/// `(mean latitude in radians, its cosine)`: the reference for the local planar projection.
+///
+/// Pass the same pair to projection and back-projection so they use the same plane.
 pub fn local_planar_km_params(latitudes: &[f64]) -> (f64, f64) {
     let n = latitudes.len();
     if n == 0 {
@@ -160,10 +168,10 @@ pub fn local_planar_km_params(latitudes: &[f64]) -> (f64, f64) {
     (mean_lat_rad, mean_lat_rad.cos())
 }
 
-/// Same projection as [`project_local_planar_km`], but with the reference
-/// latitude supplied explicitly (rather than recomputed from `latitudes`) so
-/// callers that need the inverse via [`unproject_local_planar_km`] can reuse
-/// identical parameters on both legs of the round-trip.
+/// [`project_local_planar_km`] with the reference latitude supplied by the caller.
+///
+/// Only `cos_mean_lat` affects the result; `mean_lat_rad` is accepted so the output of
+/// [`local_planar_km_params`] can be passed through unchanged.
 pub fn project_local_planar_km_with_params(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -183,10 +191,8 @@ pub fn project_local_planar_km_with_params(
         .collect()
 }
 
-/// Inverse of [`project_local_planar_km_with_params`]: maps local
-/// equirectangular planar kilometre `(x_km, y_km)` points back to
-/// `(latitude, longitude)` degrees, using the same `mean_lat_rad`/
-/// `cos_mean_lat` reference parameters the forward projection used.
+/// Inverse of [`project_local_planar_km_with_params`]: returns `(latitudes, longitudes)` in
+/// degrees. As there, `mean_lat_rad` does not affect the result.
 pub fn unproject_local_planar_km(
     points: &[(f64, f64)],
     mean_lat_rad: f64,
@@ -202,11 +208,9 @@ pub fn unproject_local_planar_km(
     (lats, lngs)
 }
 
-/// Shortest planar Euclidean distance from `point` to the segment `a`-`b`.
+/// Distance from `point` to the segment `a`-`b`, all as projected `(x_km, y_km)` pairs.
 ///
-/// All inputs are `(x_km, y_km)` pairs already produced by
-/// [`project_local_planar_km`]; the result is in the same km units. When `a`
-/// and `b` coincide, this is simply the distance from `point` to `a`.
+/// If `a == b` this is the distance to `a`.
 pub fn point_to_segment_distance_km(point: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
     let (px, py) = point;
     let (ax, ay) = a;
@@ -229,14 +233,10 @@ pub fn point_to_segment_distance_km(point: (f64, f64), a: (f64, f64), b: (f64, f
     (ddx * ddx + ddy * ddy).sqrt()
 }
 
-/// Initial compass bearing (degrees, `[0, 360)`, `0` = north, clockwise) from
-/// `(lat1, lng1)` to `(lat2, lng2)`.
+/// Initial compass bearing from point 1 to point 2, in degrees in `[0, 360)` (0 = north,
+/// clockwise).
 ///
-/// Ported from MovingPandas' `calculate_initial_compass_bearing`
-/// (`θ = atan2(sin(Δlong).cos(lat2), cos(lat1).sin(lat2) −
-/// sin(lat1).cos(lat2).cos(Δlong))`, normalized to `[0, 360)`), so
-/// `fastmob.preprocessing.segment(method="angle_change")` stays directly
-/// comparable to MovingPandas' `AngleChangeSplitter` reference behavior.
+/// Same formula as MovingPandas, whose angle-change splitter `segment` reproduces.
 pub fn bearing_deg(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
     let lat1_rad = lat1.to_radians();
     let lat2_rad = lat2.to_radians();
@@ -249,18 +249,22 @@ pub fn bearing_deg(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
     (initial_bearing_deg + 360.0) % 360.0
 }
 
-/// Smaller angle (degrees, `[0, 180]`) between two compass bearings, handling
-/// wraparound across the `0/360` boundary.
-///
-/// Ported from MovingPandas' `angular_difference`
-/// (`geometry_utils.py`): `diff = |a - b|`, then `|diff - 360|` if
-/// `diff > 180`.
+/// Smaller angle between two compass bearings, in degrees in `[0, 180]`.
 pub fn angular_difference(degrees1: f64, degrees2: f64) -> f64 {
     let diff = (degrees1 - degrees2).abs();
     if diff > 180.0 {
         (diff - 360.0).abs()
     } else {
         diff
+    }
+}
+
+/// Speed in km/h for a distance covered in `dt_s` seconds; 0 if `dt_s` is not positive.
+pub(crate) fn speed_kmh(dist_km: f64, dt_s: f64) -> f64 {
+    if dt_s > 0.0 {
+        dist_km / dt_s * SECONDS_PER_HOUR
+    } else {
+        0.0
     }
 }
 

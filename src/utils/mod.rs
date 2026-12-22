@@ -1,3 +1,5 @@
+//! Helpers shared by the rest of the crate: distances, projections and input validation.
+
 pub mod haversine;
 pub mod helpers;
 
