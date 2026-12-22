@@ -1,10 +1,16 @@
+//! Gravity model: the flow from `i` to `j` grows with both places' relevance and falls with
+//! distance through a "deterrence" function.
+
 use rayon::prelude::*;
 use std::sync::Arc;
 
 use crate::utils::haversine::{EARTH_RADIUS_KM, haversine_km};
 
+/// Gravity rows kept by [`CachedGravityOdRows`].
 pub const EPR_OD_CACHE_SIZE: u64 = 2_000;
 
+/// [`haversine_km`] for coordinates already in radians, so the full matrix converts each point
+/// only once.
 fn haversine_km_radians(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let dlat = lat1 - lat2;
     let dlon = lon1 - lon2;
@@ -15,6 +21,8 @@ fn haversine_km_radians(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     EARTH_RADIUS_KM * ds
 }
 
+/// `exp(-distance * arg)` if `deterrence_type` is `"exponential"`, otherwise
+/// `distance ^ arg` (a power law, so `arg` is normally negative).
 pub fn deterrence(distance: f64, deterrence_type: &str, arg: f64) -> f64 {
     if deterrence_type == "exponential" {
         (-distance * arg).exp()
@@ -23,6 +31,8 @@ pub fn deterrence(distance: f64, deterrence_type: &str, arg: f64) -> f64 {
     }
 }
 
+/// Gravity destination rows computed on demand and cached, so simulations over many locations
+/// never build the `n * n` matrix.
 pub struct CachedGravityOdRows<'a> {
     cache: moka::sync::Cache<usize, Arc<[f64]>>,
     lats: &'a [f64],
@@ -34,7 +44,7 @@ pub struct CachedGravityOdRows<'a> {
 }
 
 impl<'a> CachedGravityOdRows<'a> {
-    #[allow(clippy::too_many_arguments)]
+    /// Destination weights are `rels^dest_exp`, origin weights `rels^origin_exp`.
     pub fn new(
         lats: &'a [f64],
         lons: &'a [f64],
@@ -57,6 +67,7 @@ impl<'a> CachedGravityOdRows<'a> {
         }
     }
 
+    /// The row of `origin`, as built by [`gravity_od_row_seq`]. Thread-safe.
     pub fn get(&self, origin: usize) -> Arc<[f64]> {
         self.cache.get_with(origin, || {
             Arc::from(gravity_od_row_seq(
@@ -72,6 +83,21 @@ impl<'a> CachedGravityOdRows<'a> {
     }
 }
 
+/// Scales `row` to sum to 1; an all-zero row becomes uniform.
+fn normalize_or_uniform(row: &mut [f64]) {
+    let total: f64 = row.iter().sum();
+    if total != 0.0 {
+        row.iter_mut().for_each(|v| *v /= total);
+    } else if !row.is_empty() {
+        row.fill(1.0 / row.len() as f64);
+    }
+}
+
+/// **Cumulative** destination probabilities from `origin` (the last entry is 1), ready for
+/// [`cdf_choice`](crate::models::shared::cdf_choice). The origin itself and non-finite scores
+/// weigh 0; if every weight is 0 the row is uniform.
+///
+/// The relevance slices already include their exponents.
 pub fn gravity_od_row_seq(
     origin: usize,
     lats: &[f64],
@@ -93,12 +119,7 @@ pub fn gravity_od_row_seq(
             if s.is_finite() { s } else { 0.0 }
         })
         .collect();
-    let total: f64 = row.iter().sum();
-    if total != 0.0 {
-        row.iter_mut().for_each(|v| *v /= total);
-    } else if n > 0 {
-        row.fill(1.0 / n as f64);
-    }
+    normalize_or_uniform(&mut row);
     let mut cumsum = 0.0;
     for value in &mut row {
         cumsum += *value;
@@ -107,6 +128,8 @@ pub fn gravity_od_row_seq(
     row
 }
 
+/// Returns the common length of `(name, length)` pairs, or an error naming the first that
+/// differs from the first pair's length.
 pub fn validate_equal_lengths(arrays: &[(&str, usize)]) -> Result<usize, String> {
     let Some((_, n)) = arrays.first() else {
         return Ok(0);
@@ -121,7 +144,13 @@ pub fn validate_equal_lengths(arrays: &[(&str, usize)]) -> Result<usize, String>
     Ok(*n)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The full row-major `n * n` gravity matrix (zero diagonal).
+///
+/// With `gravity_type == "globally constrained"` the whole matrix sums to 1; otherwise each
+/// row does (origin constrained). With `out_format == "flows"` the probabilities are scaled by
+/// the outflows (total or per origin).
+///
+/// Panics if the input is empty.
 pub fn gravity_matrix_impl(
     lats: &[f64],
     lons: &[f64],
@@ -200,7 +229,8 @@ pub fn gravity_matrix_impl(
     Ok(matrix)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Destination probabilities (not cumulative) from one origin, computed in parallel. Weights
+/// follow [`gravity_od_row_seq`].
 pub fn gravity_od_row_impl(
     origin: usize,
     latitudes: &[f64],
@@ -238,14 +268,6 @@ pub fn gravity_od_row_impl(
             if score.is_finite() { score } else { 0.0 }
         })
         .collect();
-    let total: f64 = row.iter().sum();
-    if total != 0.0 {
-        for value in &mut row {
-            *value /= total;
-        }
-    } else if n > 0 {
-        let uniform = 1.0 / n as f64;
-        row.fill(uniform);
-    }
+    normalize_or_uniform(&mut row);
     Ok(row)
 }

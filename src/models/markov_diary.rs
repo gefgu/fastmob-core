@@ -1,3 +1,11 @@
+//! Markov "mobility diary": a chain over (time slot of the day, at home or away) that generates
+//! when a synthetic agent stays home and when it goes out. DITRAS and STS-EPR turn the diary
+//! into real places.
+//!
+//! The state is `slot * 2 + typicality`, typicality 1 meaning home, so with `slots_per_day`
+//! slots the transition matrix is `(2 * slots_per_day)²`. The abstract locations in a diary are
+//! 0 for home and 1, 2, … for the successive other places of one trip away.
+
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rayon::prelude::*;
@@ -7,14 +15,10 @@ use crate::models::shared::{cdf_choice, derive_agent_seed};
 
 const SECONDS_PER_DAY: i64 = 86_400;
 const NS_PER_SECOND: i64 = 1_000_000_000;
-/// Default temporal granularity: 24 hourly slots per day (the historical behaviour).
+/// Default time resolution: hourly slots.
 pub const DEFAULT_SLOTS_PER_DAY: usize = 24;
 
-// State encoding: state_idx = slot * 2 + typicality
-// typicality: 0 = non-typical (other), 1 = typical (home)
-// There are `slots_per_day` slots of the day and 2 typicality values, so the
-// Markov chain has `n_states = slots_per_day * 2` states and an
-// `n_states * n_states` transition matrix.
+/// Row/column of a `(slot, typicality)` state in the transition matrix.
 #[inline(always)]
 fn state_idx(slot: usize, typicality: usize) -> usize {
     slot * 2 + typicality
@@ -30,14 +34,11 @@ fn slot_seconds_for(slots_per_day: usize) -> i64 {
     SECONDS_PER_DAY / slots_per_day as i64
 }
 
-/// Accumulate raw transition counts from one user's pre-processed slot value sequence.
+/// Adds one user's transitions to the flat `n_states * n_states` matrix `counts`.
 ///
-/// `values`: per-slot location rank sequence (rank 1 = home).
-/// `shift`: starting slot (0..slots_per_day) of the first entry.
-/// `counts`: mutable flat `n_states * n_states` accumulator (caller zeroes before first user).
-/// `slots_per_day`: number of time slots per day (24 = hourly, 96 = 15-min, 288 = 5-min).
-///
-/// Implements the same tau-lookahead logic as Python `_update_markov_chain`.
+/// `values` is the user's location rank for every time slot (1 = home), starting at slot of day
+/// `shift`. A stretch of slots at the same non-home place counts as **one** transition, to the
+/// slot where the stretch ends.
 pub fn markov_diary_update_chain_impl(
     values: &[usize],
     shift: usize,
@@ -61,67 +62,37 @@ pub fn markov_diary_update_chain_impl(
 
     while slot + 1 < n {
         let h = (slot + shift) % slots_per_day;
-        let next_h = (h + 1) % slots_per_day;
-        let loc_h = values[slot];
-        let next_loc_h = values[slot + 1];
-
-        if loc_h == home {
-            if next_loc_h == home {
-                // home → home
-                counts[state_idx(h, typical) * n_states + state_idx(next_h, typical)] += 1.0;
-                slot += 1;
-            } else if slot + 2 < n {
-                // home → other: scan tau
-                let mut tau = 1usize;
-                let mut j = slot + 2;
-                while j < n {
-                    if values[j] == next_loc_h {
-                        tau += 1;
-                        j += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let next_state_h = (h + tau) % slots_per_day;
-                counts[state_idx(h, typical) * n_states + state_idx(next_state_h, non_typical)] +=
-                    1.0;
-                slot = j.saturating_sub(2);
-                slot += 1;
-            } else {
-                break;
-            }
+        let next_location = values[slot + 1];
+        let from = if values[slot] == home {
+            typical
         } else {
-            // currently at non-home
-            if next_loc_h == home {
-                // other → home
-                counts[state_idx(h, non_typical) * n_states + state_idx(next_h, typical)] += 1.0;
-                slot += 1;
-            } else if slot + 2 < n {
-                // other → same other: scan tau
-                let mut tau = 1usize;
-                let mut j = slot + 2;
-                while j < n {
-                    if values[j] == next_loc_h {
-                        tau += 1;
-                        j += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let next_state_h = (h + tau) % slots_per_day;
-                counts[state_idx(h, non_typical) * n_states
-                    + state_idx(next_state_h, non_typical)] += 1.0;
-                slot = j.saturating_sub(2);
-                slot += 1;
-            } else {
-                break;
+            non_typical
+        };
+        let row = state_idx(h, from) * n_states;
+
+        if next_location == home {
+            let next_h = (h + 1) % slots_per_day;
+            counts[row + state_idx(next_h, typical)] += 1.0;
+            slot += 1;
+        } else if slot + 2 < n {
+            // `tau` is the length of the stay that starts at the next slot.
+            let mut tau = 1usize;
+            let mut j = slot + 2;
+            while j < n && values[j] == next_location {
+                tau += 1;
+                j += 1;
             }
+            let next_h = (h + tau) % slots_per_day;
+            counts[row + state_idx(next_h, non_typical)] += 1.0;
+            slot = j - 1; // the last slot of that stay
+        } else {
+            break;
         }
     }
     Ok(())
 }
 
-/// Normalise counts in-place: each row sums to 1 (all-zero rows stay zero).
+/// Scales each row of `counts` to sum to 1 (all-zero rows stay zero).
 pub fn markov_diary_normalize_impl(counts: &mut [f64], n_states: usize) {
     for row in counts.chunks_mut(n_states) {
         let total: f64 = row.iter().sum();
@@ -133,7 +104,7 @@ pub fn markov_diary_normalize_impl(counts: &mut [f64], n_states: usize) {
     }
 }
 
-/// Convert normalized probability matrix to CDF matrix (each row is cumulative).
+/// Turns each row of probabilities into cumulative probabilities.
 pub fn markov_diary_build_cdf_impl(probs: &[f64], n_states: usize) -> Vec<f64> {
     let mut cdf = probs.to_vec();
     for row in cdf.chunks_mut(n_states) {
@@ -146,6 +117,7 @@ pub fn markov_diary_build_cdf_impl(probs: &[f64], n_states: usize) -> Vec<f64> {
     cdf
 }
 
+/// Checks equal lengths and non-negative factorized codes.
 fn validate_fit_inputs(
     uids: &[i64],
     timestamps_ns: &[i64],
@@ -163,10 +135,13 @@ fn validate_fit_inputs(
     Ok(())
 }
 
+/// Number of the slot (since the epoch) containing `ns`.
 fn floor_slot(ns: i64, slot_ns: i64) -> i64 {
     ns.div_euclid(slot_ns)
 }
 
+/// `(rank, frequency, first position)` of each of a user's locations. Rank 1 is the most
+/// frequent (taken as home); ties go to the one seen first.
 fn location_ranks(
     rows: &[usize],
     loc_codes: &[i64],
@@ -199,6 +174,8 @@ fn location_ranks(
     (ranks, freq, first_seen)
 }
 
+/// The main location of each slot: most rows in the slot, then most frequent overall, then
+/// seen first, then lowest code.
 fn best_locations_by_slot(
     rows: &[usize],
     timestamps_ns: &[i64],
@@ -245,6 +222,8 @@ fn best_locations_by_slot(
     best_by_slot
 }
 
+/// A user's location rank for every slot from their first to their last row, and the slot of
+/// day of the first. Empty slots repeat the previous location.
 fn create_time_series_for_rows(
     timestamps_ns: &[i64],
     loc_codes: &[i64],
@@ -303,6 +282,14 @@ fn create_time_series_for_rows(
     Ok(Some((values, shift)))
 }
 
+/// Fits the chain on real data and returns its cumulative transition matrix.
+///
+/// Rows are `(uid, timestamp, location)` with factorized (0-based) codes; only the first
+/// `n_individuals` user codes are used.
+///
+/// 1. Turn each user's rows into one location rank per time slot.
+/// 2. Count transitions, per user in parallel, and add them up.
+/// 3. Normalize the rows and accumulate them.
 pub fn markov_diary_fit_from_arrays_impl(
     uids: &[i64],
     timestamps_ns: &[i64],
@@ -321,7 +308,6 @@ pub fn markov_diary_fit_from_arrays_impl(
     let selected_users = uids
         .iter()
         .copied()
-        .filter(|&uid| uid >= 0)
         .max()
         .map(|max_uid| n_individuals.min(max_uid as usize + 1))
         .unwrap_or(0);
@@ -363,16 +349,14 @@ pub fn markov_diary_fit_from_arrays_impl(
     Ok(markov_diary_build_cdf_impl(&probs, n_states))
 }
 
-/// Generate one diary from the CDF matrix.
-/// Returns parallel arrays: (unix_timestamps_seconds, abstract_locations).
+/// Generates one diary of `diary_length` slots of `slot_seconds` from the cumulative matrix.
 ///
-/// Mirrors `_generate_list` logic:
-/// - Start state: (slot=0, typicality=home=1)
-/// - Abstract location: 0 = home, 1,2,3,… = other locations in encounter order
-/// - The returned diary is "short" (consecutive identical locations are deduplicated)
+/// Returns `(timestamps in seconds, abstract locations)`, keeping only the entries where the
+/// location changes. The diary starts at home at `start_ts`.
 ///
-/// `diary_length` is the number of time slots to generate (not hours).
-/// `slots_per_day` / `slot_seconds` define the temporal granularity.
+/// 1. Walk the chain from "home, slot 0" until the slots are covered.
+/// 2. Expand each step into one entry per slot.
+/// 3. Drop repeats of the same location.
 pub fn markov_diary_generate_impl(
     cdf_matrix: &[f64],
     diary_length: usize,
@@ -384,7 +368,7 @@ pub fn markov_diary_generate_impl(
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
     let n_states = n_states_for(slots_per_day);
 
-    // --- generate state sequence V ---
+    // 1. State sequence.
     let mut v: Vec<(usize, usize)> = Vec::with_capacity(diary_length / 4 + 4);
     let prev_state = (0usize, 1usize); // slot=0, home=typical
     v.push(prev_state);
@@ -398,7 +382,7 @@ pub fn markov_diary_generate_impl(
         let row_total = row[n_states - 1];
 
         let next_state_idx = if row_total <= 0.0 || !row_total.is_finite() {
-            // fallback: advance to next slot, same typicality
+            // never observed: stay as we are for one slot
             state_idx((prev_state.0 + 1) % slots_per_day, prev_state.1)
         } else {
             cdf_choice(&mut rng, row)
@@ -415,9 +399,7 @@ pub fn markov_diary_generate_impl(
         prev_state = next_state;
     }
 
-    // --- build full per-slot diary ---
-    // diary entries: (timestamp_s, abstract_location)
-    // abstract_location 0 = home, 1+ = other visit orders
+    // 2. One `(timestamp, abstract location)` entry per slot.
     let mut current_ts = start_ts;
     let mut diary: Vec<(i64, i32)> = Vec::with_capacity(diary_length + 4);
     diary.push((current_ts, 0i32));
@@ -429,7 +411,6 @@ pub fn markov_diary_generate_impl(
         let (h_prev, _) = prev;
         let (h_next, s_next) = next;
         if s_next == 1 {
-            // home
             current_ts += slot_seconds;
             diary.push((current_ts, 0));
             other_count = 1;
@@ -447,7 +428,7 @@ pub fn markov_diary_generate_impl(
         }
     }
 
-    // --- build short diary (deduplicate consecutive same abstract_location) ---
+    // 3. Keep only the changes.
     let mut timestamps: Vec<i64> = Vec::with_capacity(diary_length);
     let mut abstract_locs: Vec<i32> = Vec::with_capacity(diary_length);
     let mut prev_loc: i32 = -1;
@@ -462,26 +443,21 @@ pub fn markov_diary_generate_impl(
     (timestamps, abstract_locs)
 }
 
-/// Build a home-only CDF matrix: agents always remain at home (abstract_location=0).
-///
-/// Encodes a Markov chain that transitions slot-by-slot, always staying in the
-/// home/typical state (typicality=1). Used as a fallback when no diary has been fitted.
+/// A cumulative matrix that always stays home, used when no diary has been fitted.
 fn markov_diary_home_only_cdf_impl(slots_per_day: usize) -> Vec<f64> {
     let n_states = n_states_for(slots_per_day);
     let mut probs = vec![0.0_f64; n_states * n_states];
     for h in 0..slots_per_day {
         let next_h = (h + 1) % slots_per_day;
-        // State h*2+1 = home at slot h  →  state next_h*2+1 = home at slot next_h
         probs[state_idx(h, 1) * n_states + state_idx(next_h, 1)] = 1.0;
     }
     markov_diary_build_cdf_impl(&probs, n_states)
 }
 
-/// Batch-generate diaries for `n_agents` in parallel (independent per agent).
-/// Returns flat arrays + per-agent slice boundaries.
+/// Generates `n_agents` independent diaries in parallel.
 ///
-/// When `cdf_matrix` is `None`, a home-only fallback CDF is used so that every
-/// diary slot carries `abstract_location = 0` (home).
+/// Returns `(timestamps, abstract locations, starts, ends)`, agent `i` owning
+/// `starts[i]..ends[i]`. Without a `cdf_matrix` every agent stays at home.
 pub fn markov_diary_batch_generate_impl(
     cdf_matrix: Option<&[f64]>,
     diary_length: usize,

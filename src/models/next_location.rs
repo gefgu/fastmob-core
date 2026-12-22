@@ -1,65 +1,33 @@
-//! Order-k Markov chain next-location predictor, with backoff to lower
-//! orders on an unseen context.
+//! Next-location prediction with an order-k Markov chain per user, backing off to shorter
+//! contexts when the current one was never seen. Ported from HuMobi's `MarkovChain`; order 0
+//! is its `TopLoc` baseline (the most frequent location).
 //!
-//! Distinct from `models::markov_diary`'s `MarkovDiaryGenerator`, which is a
-//! fixed 48-state hour-of-day x home/away chain that *generates* synthetic
-//! mobility diaries. This is an arbitrary-order-k chain fit directly over a
-//! user's own dense-coded location-id *sequence*, used to *predict* the next
-//! entry in that same sequence -- a different concept despite both being
-//! "Markov chains over mobility."
+//! This predicts from a user's own sequence of location codes. It is unrelated to
+//! [`super::markov_diary`], which generates synthetic home/away diaries.
 //!
-//! Ported from HuMobi's `predictors.markov.MarkovChain` (order-k transition
-//! counts with backoff) and `predictors.wrapper.TopLoc` (the order-0,
-//! most-frequent-location baseline, which this implementation gets "for
-//! free" as the order-0 table).
+//! ## Data structure
 //!
-//! ## Arena-allocated trie backend
+//! Each user's counts are a prefix tree of contexts, stored in one `Vec` of nodes. The root is
+//! the order-0 context; following an edge goes one step further **back** in time, so a node at
+//! depth `d` stands for the last `d` locations. One walk down the tree therefore records (when
+//! fitting) or finds (when predicting) every order at once, and backing off is just using the
+//! deepest node reached: every node has at least one recorded transition.
 //!
-//! Per-user transition counts are stored as an **arena-allocated prefix
-//! trie** over **user-local dense `u16` codes**, not the nested
-//! `FxHashMap<Vec<u64>, FxHashMap<u64, u32>>` tables an earlier version of
-//! this module used. Two things motivated the rewrite: that nested design
-//! heap-allocated a fresh `Vec<u64>` context key on *every* (order, position)
-//! pair during fitting (`seq[i - k..i].to_vec()`), and hashed a
-//! variable-length `Vec<u64>` per lookup at both fit and predict time --
-//! both expensive relative to how small the actual per-context transition
-//! counts are for one user (human mobility is highly routine: a handful of
-//! distinct next-locations per context is typical).
-//!
-//! The trie encodes context length via tree depth: the root (depth 0) is
-//! the order-0 table (global unigram counts, i.e. HuMobi's `TopLoc`
-//! baseline "for free"); a node at depth `d` represents the `d` most recent
-//! locations before the position being predicted. Edges are traversed
-//! **most-recent-first** during both fitting and prediction (i.e. the first
-//! edge taken from the root is one step back in time, the second edge two
-//! steps back, etc.) so that fitting a position's up-to-`order` contexts is
-//! a *single* incremental walk down the trie rather than `order` separate
-//! lookups, and backoff during prediction is simply "use the deepest node
-//! reached" rather than a series of independent re-lookups at shrinking `k`
-//! -- every node the trie ever creates has a non-empty `transitions` list
-//! (a transition is always recorded at the moment a node is reached/created
-//! during fitting), so the deepest reachable node already *is* the correct
-//! backoff target.
-//!
-//! Per-user location codes are further re-mapped from the (sparse, global)
-//! `u64` codes into a dense, per-user `u16` numbering (`fit_one_user`'s
-//! local dense-coding pass) so that both the trie's edge labels and
-//! transition keys fit in 2 bytes instead of 8 -- trie children/transitions
-//! are small `Vec<(u16, _)>`s scanned linearly rather than hashed, which is
-//! the same "small-N linear scan beats hashing" bet the rest of this
-//! design makes, and keeps nodes compact and cache-friendly. A user with
-//! more than `u16::MAX + 1` distinct locations (unseen in practice for the
-//! real GPS/check-in datasets this has been benchmarked against, whose most
-//! active users see totals, let alone *distinct* locations, in the
-//! thousands at most) fails fast with an error rather than silently
-//! wrapping codes.
+//! Location codes are renumbered per user into `u16`, which keeps nodes small. Children and
+//! transitions are short lists searched linearly, since people rarely have more than a handful
+//! of next places per context. A user with more than 65,536 distinct locations is an error.
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
+use crate::utils::helpers::user_range;
+
+/// Settings of the predictor.
 #[derive(Clone, Copy)]
 pub struct NextLocationConfig {
+    /// Number of previous locations used as context.
     pub order: usize,
+    /// Use a shorter context when the full one was never seen.
     pub backoff: bool,
 }
 
@@ -69,40 +37,25 @@ impl NextLocationConfig {
     }
 }
 
-/// One node of a user's context trie: `depth` (implicit, via tree position)
-/// is the context length that node represents. `children` maps "one more
-/// step back in time has this location code" -> child node index;
-/// `transitions` maps "the observed next-location from this exact context"
-/// -> observed count. Both are small `Vec`s (see module docs), scanned
-/// linearly rather than hashed.
+/// A context: `children` maps the location one step further back to its node, `transitions`
+/// counts what came next. Both are `(local code, value)` lists.
 #[derive(Default, Clone)]
 struct TrieNode {
     children: Vec<(u16, u32)>,
     transitions: Vec<(u16, u32)>,
 }
 
-/// Order-k (+ backoff) Markov model for one user, backed by an
-/// arena-allocated context trie over that user's own dense-coded (`u16`)
-/// location sequence. See module docs for the trie's shape/traversal
-/// convention.
+/// The fitted model of one user (see the module docs).
 pub struct MarkovLocationModel {
     order: usize,
     backoff: bool,
-    /// `local_to_global[local_code as usize] == global_code`. Also doubles
-    /// as the lookup table for translating an incoming (global-coded)
-    /// prediction context into this user's local codes: a linear scan over
-    /// this array, not a second hash map, per the same small-N bet the trie
-    /// itself makes (at most `order` such lookups per `predict_one` call).
+    /// The global code of each local `u16` code.
     local_to_global: Vec<u32>,
-    /// Flat node storage; index 0 is always the root (order-0 context).
-    /// Child/parent links are plain `u32` indices into this `Vec`, not
-    /// pointers -- keeps every node contiguous and cheaply relocatable, and
-    /// avoids `Rc`/`Box` indirection entirely.
+    /// All nodes; index 0 is the root and children refer to each other by index.
     arena: Vec<TrieNode>,
 }
 
-/// Increment `node`'s count for `next`, appending a fresh `(next, 1)` entry
-/// if this is the first time `next` has been observed from `node`'s context.
+/// Counts one more observation of `next` after this node's context.
 fn record_transition(node: &mut TrieNode, next: u16) {
     for entry in node.transitions.iter_mut() {
         if entry.0 == next {
@@ -113,8 +66,7 @@ fn record_transition(node: &mut TrieNode, next: u16) {
     node.transitions.push((next, 1));
 }
 
-/// Return the child of `arena[node_idx]` reached via edge `loc`, inserting
-/// a fresh empty node and edge first if it doesn't exist yet.
+/// The child of `node_idx` along `loc`, created if missing.
 fn child_or_insert(arena: &mut Vec<TrieNode>, node_idx: u32, loc: u16) -> u32 {
     if let Some(&(_, child_idx)) = arena[node_idx as usize]
         .children
@@ -129,19 +81,13 @@ fn child_or_insert(arena: &mut Vec<TrieNode>, node_idx: u32, loc: u16) -> u32 {
     child_idx
 }
 
-/// Fit one user's order-k (+ backoff) context trie from their
-/// chronologically-sorted global location-code sequence.
+/// Fits one user's model from their location codes in time order.
 ///
-/// Two passes: (1) a one-time dense-coding pass mapping this user's
-/// distinct global `u64` codes to sequential `u16`s (a temporary hash map
-/// is used *here only* -- a single flat map for a single `O(seq.len())`
-/// pass, not the nested per-transition hashing this module used to do; see
-/// module docs), and (2) the zero-heap-allocation trie-building loop
-/// itself: for each position, walk backward up to `order` steps,
-/// descending/creating one trie node per step and recording a transition
-/// at each depth reached -- no `Vec` is allocated per (position, order)
-/// pair the way the old `seq[i - k..i].to_vec()` context key was.
+/// 1. Renumber the user's locations to `u16`.
+/// 2. For each position, walk back up to `order` steps and record the location at every node
+///    passed.
 fn fit_one_user(seq: &[u32], config: &NextLocationConfig) -> Result<MarkovLocationModel, String> {
+    // 1. Local codes.
     let mut global_to_local: FxHashMap<u32, u16> = FxHashMap::default();
     let mut local_to_global: Vec<u32> = Vec::new();
     let mut local_seq: Vec<u16> = Vec::with_capacity(seq.len());
@@ -166,6 +112,7 @@ fn fit_one_user(seq: &[u32], config: &NextLocationConfig) -> Result<MarkovLocati
         local_seq.push(local);
     }
 
+    // 2. Build the tree.
     let mut arena: Vec<TrieNode> = vec![TrieNode::default()];
     let n = local_seq.len();
     for i in 0..n {
@@ -189,11 +136,12 @@ fn fit_one_user(seq: &[u32], config: &NextLocationConfig) -> Result<MarkovLocati
     })
 }
 
-// TODO(cleanup): `valid_rows` is indexed without checking its length (and `ends`/indices are trusted). Python callers validate, direct Rust callers
-// TODO(cleanup): (e.g. fastmob-rs) do not: return Err or debug_assert on mismatched lengths.
-/// Fit one order-k (+ backoff) Markov model per user from each user's
-/// chronologically-sorted location-code sequence
-/// (`location_codes[sorted_indices[start..end]]`), in parallel via rayon.
+/// Fits one model per user in parallel. User `i`'s codes, in time order, are
+/// `location_codes[sorted_indices[ends[i - 1]..ends[i]]]`.
+///
+/// # Panics
+///
+/// Panics if `ends` decreases or exceeds `sorted_indices`.
 pub fn markov_fit_indexed(
     location_codes: &[u32],
     sorted_indices: &[usize],
@@ -208,9 +156,7 @@ pub fn markov_fit_indexed(
     (0..ends.len())
         .into_par_iter()
         .map(|i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
-            let seq: Vec<u32> = sorted_indices[start..end]
+            let seq: Vec<u32> = sorted_indices[user_range(ends, i)]
                 .iter()
                 .map(|&idx| location_codes[idx])
                 .collect();
@@ -219,31 +165,20 @@ pub fn markov_fit_indexed(
         .collect()
 }
 
+/// Candidates for one user, best first.
 struct PredictionResult {
     codes: Vec<u32>,
     probs: Vec<f64>,
 }
 
-/// Descending-by-count comparator, ties broken by ascending **global** code
-/// (matches the old `FxHashMap`-backed implementation's tie-break, which
-/// iterated a hash map in arbitrary order and then sorted by the real
-/// global `u64` code). Deliberately takes `(u64, u32)` pairs, not the
-/// trie's internal `(u16, u32)` local-code pairs: local codes are assigned
-/// in first-seen order per user, which has no relationship to global code
-/// order, so tie-breaking on the local code would silently reorder ties
-/// relative to the original implementation -- caught by
-/// `differential_matches_naive_nested_hashmap_reference` before this
-/// comment existed.
+/// Orders `(global code, count)` by count (descending), then code. It must compare global
+/// codes: local codes follow first appearance, which would change how ties are broken.
 fn by_count_desc(a: &(u32, u32), b: &(u32, u32)) -> std::cmp::Ordering {
     b.1.cmp(&a.1).then(a.0.cmp(&b.0))
 }
 
-/// Reduce `items` (already translated to global codes) to (up to) its
-/// top-`top_k` entries by descending count, fully ordered. Uses
-/// `select_nth_unstable_by` for an O(N) partition step when `items` is
-/// larger than `top_k`, rather than an O(N log N) full sort -- only the
-/// resulting (small, <= `top_k`-sized) slice is fully sorted afterward, for
-/// a deterministic final order.
+/// Keeps the best `top_k` items, sorted. Partitions before sorting so that only the kept items
+/// are fully sorted.
 fn select_top_k(items: &mut Vec<(u32, u32)>, top_k: usize) {
     if items.len() > top_k {
         if top_k == 0 {
@@ -256,17 +191,13 @@ fn select_top_k(items: &mut Vec<(u32, u32)>, top_k: usize) {
     items.sort_by(by_count_desc);
 }
 
+/// The most likely next locations after `context` (global codes, oldest first), with their
+/// probabilities. Empty if the context is unknown and backoff is off.
 fn predict_one(model: &MarkovLocationModel, context: &[u32], top_k: usize) -> PredictionResult {
     let max_k = model.order.min(context.len());
 
-    // Walk backward from the most recent context element, descending the
-    // trie one edge per step. `reached_depth` stops growing the moment a
-    // step's global code is unknown to this user or has no matching child
-    // edge -- at that point `node_idx` is already the correct backoff
-    // target (see module docs: every node the trie contains has recorded
-    // at least one transition), so there is no need for a second,
-    // shrinking-k lookup loop the way the old table-per-order design
-    // needed.
+    // Walk down from the most recent location until a step is unknown; the node reached is
+    // the backoff target.
     let mut node_idx: u32 = 0;
     let mut reached_depth: usize = 0;
     for step in 1..=max_k {
@@ -290,10 +221,7 @@ fn predict_one(model: &MarkovLocationModel, context: &[u32], top_k: usize) -> Pr
         reached_depth = step;
     }
 
-    // Backoff disabled and the exact order-k context wasn't fully reached:
-    // return nothing, matching the old implementation's "only ever try
-    // k == max_k when backoff is off" behavior -- do not fall back to
-    // whatever shorter context was reached.
+    // Without backoff only the full context counts.
     if reached_depth < max_k && !model.backoff {
         return PredictionResult {
             codes: Vec::new(),
@@ -326,12 +254,10 @@ fn predict_one(model: &MarkovLocationModel, context: &[u32], top_k: usize) -> Pr
     }
 }
 
-/// Batched next-location prediction: one context vector per user (in the
-/// same user order as `models`), returning up to `top_k` candidates per
-/// user by descending count, backing off from order `model.order` down to
-/// order 0 on an unseen context (when `model.backoff`). Flat output +
-/// user-boundary convention (matches `location_frequency.rs`/
-/// `recency_rank.rs`) since the candidate count varies per user.
+/// Up to `top_k` next-location candidates for each user, in the order of `models`.
+///
+/// User `i`'s context is `context_codes[context_starts[i]..context_ends[i]]`. Returns
+/// `(codes, probabilities, starts, ends)`, user `i` owning `starts[i]..ends[i]` of the first two.
 pub fn markov_predict_batch(
     models: &[MarkovLocationModel],
     context_codes: &[u32],
@@ -473,12 +399,7 @@ mod tests {
         assert_eq!(pred.codes, vec![42]);
     }
 
-    // -----------------------------------------------------------------
-    // Differential test against a from-scratch naive reference
-    // implementation (the pre-trie nested-hashmap design), to gain strong
-    // confidence the trie rewrite is behaviorally equivalent, not just
-    // passing the hand-picked cases above.
-    // -----------------------------------------------------------------
+    // Differential test against a plain nested-hash-map implementation.
 
     fn naive_fit(seq: &[u32], order: usize) -> Vec<FxHashMap<Vec<u32>, FxHashMap<u32, u32>>> {
         let mut tables: Vec<FxHashMap<Vec<u32>, FxHashMap<u32, u32>>> =
@@ -493,10 +414,7 @@ mod tests {
         tables
     }
 
-    /// Returns the full (code, count) set HuMobi/the old implementation
-    /// would predict from, at whatever order backoff settles on -- same
-    /// semantics as `predict_one`, but built independently from a plain
-    /// `FxHashMap`, for differential comparison.
+    /// The counts `predict_one` should predict from, found independently of the tree.
     fn naive_predict_set(
         tables: &[FxHashMap<Vec<u32>, FxHashMap<u32, u32>>],
         context: &[u32],

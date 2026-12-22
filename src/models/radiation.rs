@@ -1,3 +1,6 @@
+//! Radiation model of commuting flows (Simini et al., 2012): the chance of going from `i` to
+//! `j` depends on how much relevance lies closer to `i` than `j` does.
+
 use rand::SeedableRng;
 use rand::distributions::{Distribution, WeightedIndex};
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -6,9 +9,17 @@ use rayon::prelude::*;
 use crate::models::od::validate_equal_lengths;
 use crate::utils::haversine::haversine_km;
 
+/// Parallel `(origins, destinations, values)` columns.
 type RadiationResult = Result<(Vec<usize>, Vec<usize>, Vec<f64>), String>;
 
-// TODO(cleanup): builds O(n^2) (origin, destination, probability) triples; profile before optimising.
+/// Probability of each `(origin, destination)` pair, grouped by origin with destinations from
+/// nearest to farthest.
+///
+/// Origins without outflow, or holding all the relevance, produce no rows. The output has up to
+/// `n * (n - 1)` entries.
+///
+/// For each origin: sort the other places by distance, then walk outward, keeping the relevance
+/// already passed.
 pub fn model_radiation_probabilities_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -84,8 +95,8 @@ pub fn model_radiation_probabilities_impl(
     Ok((origins, destinations, probabilities))
 }
 
-/// Sample integer radiation flows without materialising a dense probability matrix
-/// in Python. Sampling is deterministic for a supplied seed.
+/// Draws each origin's `tot_outflows` trips from the radiation probabilities and returns the
+/// pairs that received at least one, with their counts. The same seed gives the same result.
 pub fn model_radiation_sample_flows_impl(
     latitudes: &[f64],
     longitudes: &[f64],

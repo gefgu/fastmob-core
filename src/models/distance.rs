@@ -1,8 +1,11 @@
+//! Dense distance matrix between locations.
+
 use rayon::prelude::*;
 
 use crate::models::od::validate_equal_lengths;
 use crate::utils::haversine::haversine_km;
 
+/// Row-major `n * n` matrix of Haversine distances in kilometres.
 pub fn model_distance_matrix_impl(
     latitudes: &[f64],
     longitudes: &[f64],
