@@ -3,9 +3,8 @@
 
 use rayon::prelude::*;
 
-use super::valid_points;
 use crate::utils::haversine::EARTH_RADIUS_KM;
-use crate::utils::helpers::user_range;
+use crate::utils::helpers::{is_valid_point, user_range};
 
 /// Radius of gyration of the points at `rows`; 0 if there are none.
 ///
@@ -107,12 +106,12 @@ pub fn radius_of_gyration_indexed_impl(
     let mut validity = Vec::with_capacity(ends.len());
     for i in 0..ends.len() {
         let valid_start = valid_indices.len();
-        valid_indices.extend(valid_points(
-            latitudes,
-            longitudes,
-            valid_rows,
-            &indices[user_range(ends, i)],
-        ));
+        // A plain push loop: `extend(valid_points(..))` made this function ~13% slower.
+        for &idx in &indices[user_range(ends, i)] {
+            if is_valid_point(latitudes, longitudes, valid_rows, idx) {
+                valid_indices.push(idx);
+            }
+        }
         let valid_end = valid_indices.len();
         valid_ranges.push((valid_start, valid_end));
         validity.push(valid_end > valid_start);
