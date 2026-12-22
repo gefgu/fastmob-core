@@ -169,6 +169,10 @@ pub fn gravity_matrix_impl(
         ("tot_outflows", tot_outflows.len()),
         ("latitudes", lats.len()),
     ])?;
+    // Rayon rejects the zero-length rows of an empty matrix.
+    if n == 0 {
+        return Ok(Vec::new());
+    }
 
     let lats_rad: Vec<f64> = lats.par_iter().map(|x| x.to_radians()).collect();
     let lons_rad: Vec<f64> = lons.par_iter().map(|x| x.to_radians()).collect();
