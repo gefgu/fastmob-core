@@ -7,9 +7,7 @@ use rayon::prelude::*;
 use std::time::Instant;
 
 use super::{fill_per_user, flatten_per_user, valid_points};
-use crate::utils::haversine::{
-    adjacent_haversine_distances_into_km, adjacent_haversine_distances_km, haversine_km,
-};
+use crate::utils::haversine::{adjacent_haversine_distances_into_km, haversine_km};
 use crate::utils::helpers::{user_range, validate_mask};
 use crate::utils::{ranges_from_ends, validate_coord_ranges, validate_indexed_coord_ends_u64};
 
@@ -146,10 +144,49 @@ pub fn jump_lengths_km(latitudes: Vec<f64>, longitudes: Vec<f64>) -> Result<Vec<
         return Err("latitudes and longitudes must have the same length".to_string());
     }
 
-    Ok(adjacent_haversine_distances_km(
-        &latitudes,
-        &longitudes,
-        0,
-        latitudes.len(),
-    ))
+    // `geo`'s Haversine, not the NumKong batch of the adjacent helper: its results differ in the last bits.
+    Ok((0..latitudes.len().saturating_sub(1))
+        .into_par_iter()
+        .map(|i| {
+            haversine_km(
+                latitudes[i],
+                longitudes[i],
+                latitudes[i + 1],
+                longitudes[i + 1],
+            )
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jump_lengths_km_is_bit_for_bit_the_scalar_haversine() {
+        let latitudes: Vec<f64> = (0..1000)
+            .map(|i| (f64::from(i) * 0.37).sin() * 80.0)
+            .collect();
+        let longitudes: Vec<f64> = (0..1000)
+            .map(|i| (f64::from(i) * 0.53).cos() * 170.0)
+            .collect();
+        let lengths = jump_lengths_km(latitudes.clone(), longitudes.clone()).unwrap();
+        assert_eq!(lengths.len(), 999);
+        for (i, length) in lengths.iter().enumerate() {
+            let expected = haversine_km(
+                latitudes[i],
+                longitudes[i],
+                latitudes[i + 1],
+                longitudes[i + 1],
+            );
+            assert_eq!(length.to_bits(), expected.to_bits(), "jump {i}");
+        }
+    }
+
+    #[test]
+    fn jump_lengths_km_needs_two_points_and_equal_lengths() {
+        assert!(jump_lengths_km(Vec::new(), Vec::new()).unwrap().is_empty());
+        assert!(jump_lengths_km(vec![1.0], vec![2.0]).unwrap().is_empty());
+        assert!(jump_lengths_km(vec![1.0], Vec::new()).is_err());
+    }
 }
