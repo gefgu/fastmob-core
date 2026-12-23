@@ -157,7 +157,13 @@ impl<'a> Corridor<'a> {
                 .chunks(LEAF)
                 .map(|block| {
                     block.iter().fold(Bounds::EMPTY, |bounds, &p| {
-                        bounds.union(Bounds { min: p, max: p })
+                        // Such a point constrains no segment, and `min` and `max` would take in
+                        // its other coordinate, leaving a side of the box without a point on it.
+                        if p.0.is_nan() || p.1.is_nan() {
+                            bounds
+                        } else {
+                            bounds.union(Bounds { min: p, max: p })
+                        }
                     })
                 })
                 .collect();
@@ -617,6 +623,22 @@ mod tests {
         let mut coords: Vec<(f64, f64)> = (0..100).map(|i| (f64::from(i), 0.0)).collect();
         coords[40] = (f64::NAN, 0.0);
         assert_eq!(farthest_feasible_index(&coords, 0, 0.5), 99);
+    }
+
+    #[test]
+    fn the_present_coordinate_of_a_half_missing_point_does_not_prune_ends() {
+        let mut coords: Vec<(f64, f64)> = (0..200)
+            .map(|i| (10.0 + 0.0001 * f64::from(i), 0.0))
+            .collect();
+        coords[0] = (0.0, 0.0);
+        // Nearly a tolerance to each side, these leave a wedge so narrow that the block of the
+        // half-missing point is stepped over. Its x would then be taken as the far side of the
+        // block, ruling out every end after it.
+        coords[1] = (10.0, 0.499);
+        coords[2] = (10.0, -0.499);
+        coords[100] = (500.0, f64::NAN);
+        assert_eq!(farthest_feasible_index(&coords, 0, 0.5), 199);
+        assert_eq!(Corridor::new(&coords, 0.5).farthest(0), 199);
     }
 
     #[test]
