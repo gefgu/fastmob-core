@@ -49,6 +49,21 @@ pub fn haversine_m_batch(
         .collect())
 }
 
+/// Kilometres between `from[0][i]`/`from[1][i]` and `to[0][i]`/`to[1][i]`, latitudes and
+/// longitudes in **radians**, with NumKong's SIMD Haversine.
+///
+/// # Panics
+///
+/// If the five slices differ in length.
+#[cfg(feature = "numkong")]
+pub(crate) fn haversine_radians_km(from: [&[f64]; 2], to: [&[f64]; 2], distances: &mut [f64]) {
+    f64::haversine(from[0], from[1], to[0], to[1], distances)
+        .expect("coordinate slices have matching lengths");
+    distances
+        .iter_mut()
+        .for_each(|distance| *distance *= NUMKONG_TO_GEO_KM);
+}
+
 /// Distances in kilometres between consecutive points of rows `start..end`.
 ///
 /// Returns `end - start - 1` values, or none if the range has fewer than two points.

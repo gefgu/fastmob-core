@@ -263,9 +263,7 @@ pub fn radius_of_gyration_checked_impl(
     let squares: Vec<f64> = pieces
         .par_iter()
         .map(|&(user, from, to)| {
-            (from..to)
-                .map(|row| centres[user].squared_distance(latitudes[row], longitudes[row]))
-                .sum()
+            centres[user].sum_squared_distances(&latitudes[from..to], &longitudes[from..to])
         })
         .collect();
     let mut total_squares = vec![0.0; ends.len()];

@@ -4,6 +4,8 @@
 use rayon::prelude::*;
 
 use crate::utils::haversine::EARTH_RADIUS_KM;
+#[cfg(feature = "numkong")]
+use crate::utils::haversine::haversine_radians_km;
 use crate::utils::helpers::{assert_mask_len, is_valid_point, user_range, validate_mask};
 
 /// Radius of gyration of the points at `rows`; 0 if there are none.
@@ -29,6 +31,9 @@ fn rog_of_rows(
 
     (sum_sq / n as f64).sqrt()
 }
+
+/// Points measured at a time by [`Centre::sum_squared_distances`].
+const DISTANCE_BLOCK: usize = 256;
 
 /// A centre of mass, with its terms of the Haversine computed once.
 #[derive(Clone, Copy)]
@@ -59,6 +64,63 @@ impl Centre {
             (dlat / 2.0).sin().powi(2) + self.cos_lat * lat_rad.cos() * (dlng / 2.0).sin().powi(2);
         let d = 2.0 * a.sqrt().asin() * EARTH_RADIUS_KM;
         d * d
+    }
+
+    /// The sum of [`Self::squared_distance`] over the points, added in order.
+    ///
+    /// With NumKong, latitudes within 90 degrees and longitudes within 360 are measured with its
+    /// SIMD Haversine, a block at a time. Other blocks take the scalar formula, which NumKong
+    /// does not follow off the sphere (it clamps where this gives NaN).
+    pub(crate) fn sum_squared_distances(self, latitudes: &[f64], longitudes: &[f64]) -> f64 {
+        latitudes
+            .chunks(DISTANCE_BLOCK)
+            .zip(longitudes.chunks(DISTANCE_BLOCK))
+            .fold(0.0, |sum, (lats, lngs)| {
+                #[cfg(feature = "numkong")]
+                if let Some(distances) = self.simd_distances_km(lats, lngs) {
+                    return distances[..lats.len()]
+                        .iter()
+                        .fold(sum, |sum, d| sum + d * d);
+                }
+                lats.iter().zip(lngs).fold(sum, |sum, (&lat, &lng)| {
+                    sum + self.squared_distance(lat, lng)
+                })
+            })
+    }
+
+    /// Kilometres from each of at most [`DISTANCE_BLOCK`] points, or `None` if one is off the
+    /// sphere.
+    #[cfg(feature = "numkong")]
+    fn simd_distances_km(
+        self,
+        latitudes: &[f64],
+        longitudes: &[f64],
+    ) -> Option<[f64; DISTANCE_BLOCK]> {
+        let within = |values: &[f64], limit: f64| {
+            values
+                .iter()
+                .fold(true, |ok, value| ok & (value.abs() <= limit))
+        };
+        if !(within(latitudes, 90.0) && within(longitudes, 360.0)) {
+            return None;
+        }
+        let n = latitudes.len();
+        let mut radians = [[0.0; DISTANCE_BLOCK]; 2];
+        for (out, degrees) in radians.iter_mut().zip([latitudes, longitudes]) {
+            for (out, value) in out.iter_mut().zip(degrees) {
+                *out = value.to_radians();
+            }
+        }
+        let mut distances = [0.0; DISTANCE_BLOCK];
+        haversine_radians_km(
+            [&radians[0][..n], &radians[1][..n]],
+            [
+                &[self.lat_rad; DISTANCE_BLOCK][..n],
+                &[self.lng_rad; DISTANCE_BLOCK][..n],
+            ],
+            &mut distances[..n],
+        );
+        Some(distances)
     }
 }
 
@@ -297,5 +359,56 @@ mod grouped_tests {
             radius_of_gyration_grouped_impl(&[], &[], None, 0, None),
             Ok((vec![], vec![]))
         );
+    }
+}
+
+#[cfg(test)]
+mod distance_tests {
+    use super::*;
+
+    #[test]
+    fn summed_distances_agree_with_the_scalar_formula() {
+        // Spreads from millimetres to the whole globe, several centres, and lengths around the
+        // block size.
+        for (lat, lng) in [(39.9, 116.4), (0.0, 0.0), (-89.9, 179.9), (51.5, -0.001)] {
+            for spread in [0.0, 1e-8, 1e-6, 1e-4, 1e-2, 1.0, 45.0] {
+                for n in [
+                    1,
+                    7,
+                    DISTANCE_BLOCK - 1,
+                    DISTANCE_BLOCK,
+                    3 * DISTANCE_BLOCK + 5,
+                ] {
+                    let lats: Vec<f64> = (0..n)
+                        .map(|i| (lat + spread * (i as f64 * 0.7).sin()).clamp(-90.0, 90.0))
+                        .collect();
+                    let lngs: Vec<f64> = (0..n)
+                        .map(|i| lng + spread * (i as f64 * 1.3).cos())
+                        .collect();
+                    let centre = Centre::from_sums(lats.iter().sum(), lngs.iter().sum(), n);
+                    let expected: f64 = lats
+                        .iter()
+                        .zip(&lngs)
+                        .map(|(&lat, &lng)| centre.squared_distance(lat, lng))
+                        .sum();
+                    let actual = centre.sum_squared_distances(&lats, &lngs);
+                    assert!(
+                        (actual - expected).abs() <= 1e-12 * expected,
+                        "{lat} {lng} {spread} {n}: {actual:e} {expected:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn points_off_the_sphere_keep_the_scalar_result() {
+        // A latitude past the pole can make the Haversine term negative, which gives NaN.
+        let centre = Centre::from_sums(0.0, 0.0, 1);
+        for (lat, lng) in [(120.0, 170.0), (100.0, 20.0), (10.0, 1000.0)] {
+            let expected = centre.squared_distance(lat, lng);
+            let actual = centre.sum_squared_distances(&[lat], &[lng]);
+            assert_eq!(actual.to_bits(), (0.0 + expected).to_bits(), "{lat} {lng}");
+        }
     }
 }
