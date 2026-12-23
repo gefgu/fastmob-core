@@ -79,3 +79,12 @@ fn predictability_limits() {
     close_all(&p, &[0.2, 1.0, 1.0]);
     assert_eq!(unique, [5, 1, 0]);
 }
+
+#[test]
+fn a_long_constant_sequence_matches_the_closed_form() {
+    // Position b of a constant sequence repeats the b symbols before it; the last one counts as 1.
+    let n = 5_000_usize;
+    let lambdas = n + (n - 2) * (n - 1) / 2;
+    let expected = (n as f64 / lambdas as f64) * (n as f64).log2();
+    assert_eq!(entropy(&vec![3; n], false), expected);
+}

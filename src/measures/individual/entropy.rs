@@ -2,7 +2,7 @@
 //! location ids in time order.
 
 use rayon::prelude::*;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// `(real_entropies, predictabilities, unique_location_counts, sequence_lengths)`.
 type PredictabilityBatchResult = (Vec<f64>, Vec<f64>, Vec<usize>, Vec<usize>);
@@ -45,13 +45,30 @@ fn validate_ranges(n_tokens: usize, ranges: &[(u64, u64)]) -> Result<(), String>
 }
 
 /// Lempel-Ziv (Kontoyiannis) estimate of the entropy rate: `n log2(n) / sum(L)`, where `L` at a
-/// position is one more than the longest run ending there that also ended earlier. O(n²).
-fn kontoyiannis_entropy<T: PartialEq>(sequence: &[T]) -> f64 {
+/// position is one more than the longest run ending there that also ended earlier.
+fn kontoyiannis_entropy(sequence: &[u32]) -> f64 {
     let n = sequence.len();
     if n <= 1 {
         return 0.0;
     }
 
+    let lambdas = if n <= PAIRWISE_MAX_LEN {
+        lambda_sum_pairwise(sequence)
+    } else {
+        lambda_sum_automaton(sequence)
+    };
+
+    (n as f64 / lambdas as f64) * (n as f64).log2()
+}
+
+/// Longest sequence whose pairs of positions are compared directly; longer ones are faster to
+/// read once into a suffix automaton.
+const PAIRWISE_MAX_LEN: usize = 32;
+
+/// `sum(L)` of `kontoyiannis_entropy` from every pair of positions, in O(n²). The last position
+/// counts as 1.
+fn lambda_sum_pairwise(sequence: &[u32]) -> usize {
+    let n = sequence.len();
     let mut col_max = vec![1_usize; n];
     let mut prev_row = vec![1_usize; n];
     let mut curr_row = vec![1_usize; n];
@@ -70,12 +87,124 @@ fn kontoyiannis_entropy<T: PartialEq>(sequence: &[T]) -> f64 {
         std::mem::swap(&mut prev_row, &mut curr_row);
     }
 
-    let lambdas: usize = col_max.iter().sum();
-    if lambdas == 0 {
-        return 0.0;
+    col_max.iter().sum()
+}
+
+/// No state, or no edge, of a `SuffixAutomaton`.
+const NONE: u32 = u32::MAX;
+
+/// A state of a `SuffixAutomaton`: the length of its longest substring, its suffix link and its
+/// last added edge.
+struct State {
+    len: u32,
+    link: u32,
+    edges: u32,
+}
+
+/// The suffix automaton of the sequence read so far: its paths from state 0 are the substrings.
+struct SuffixAutomaton {
+    states: Vec<State>,
+    /// The symbol of each edge and the next edge of the same state.
+    edges: Vec<(u32, u32)>,
+    /// The state reached from a state by a symbol, keyed on both.
+    targets: FxHashMap<u64, u32>,
+    /// The state of the whole sequence.
+    last: u32,
+}
+
+impl SuffixAutomaton {
+    fn with_capacity(n: usize) -> Self {
+        let mut states = Vec::with_capacity(2 * n);
+        states.push(State {
+            len: 0,
+            link: NONE,
+            edges: NONE,
+        });
+        Self {
+            states,
+            edges: Vec::with_capacity(3 * n),
+            targets: FxHashMap::with_capacity_and_hasher(3 * n, Default::default()),
+            last: 0,
+        }
     }
 
-    (n as f64 / lambdas as f64) * (n as f64).log2()
+    fn key(state: u32, symbol: u32) -> u64 {
+        (u64::from(state) << 32) | u64::from(symbol)
+    }
+
+    fn push_state(&mut self, len: u32, link: u32) -> u32 {
+        self.states.push(State {
+            len,
+            link,
+            edges: NONE,
+        });
+        (self.states.len() - 1) as u32
+    }
+
+    fn add_edge(&mut self, state: u32, symbol: u32, target: u32) {
+        let head = self.states[state as usize].edges;
+        self.states[state as usize].edges = self.edges.len() as u32;
+        self.edges.push((symbol, head));
+        self.targets.insert(Self::key(state, symbol), target);
+    }
+
+    /// Appends `symbol` and returns the length of the longest suffix of the new sequence that
+    /// also ends earlier in it.
+    fn push(&mut self, symbol: u32) -> usize {
+        let current = self.push_state(self.states[self.last as usize].len + 1, 0);
+        let mut state = self.last;
+        self.last = current;
+
+        let mut next = None;
+        while state != NONE {
+            next = self.targets.get(&Self::key(state, symbol)).copied();
+            if next.is_some() {
+                break;
+            }
+            self.add_edge(state, symbol, current);
+            state = self.states[state as usize].link;
+        }
+        let Some(next) = next else {
+            return 0;
+        };
+
+        let len = self.states[state as usize].len + 1;
+        let link = if len == self.states[next as usize].len {
+            next
+        } else {
+            // `next` also stands for longer substrings, which do not end here: split it.
+            let clone = self.push_state(len, self.states[next as usize].link);
+            let mut edge = self.states[next as usize].edges;
+            while edge != NONE {
+                let (other, following) = self.edges[edge as usize];
+                let target = self.targets[&Self::key(next, other)];
+                self.add_edge(clone, other, target);
+                edge = following;
+            }
+            while state != NONE {
+                match self.targets.get_mut(&Self::key(state, symbol)) {
+                    Some(target) if *target == next => *target = clone,
+                    _ => break,
+                }
+                state = self.states[state as usize].link;
+            }
+            self.states[next as usize].link = clone;
+            clone
+        };
+        self.states[current as usize].link = link;
+        self.states[link as usize].len as usize
+    }
+}
+
+/// The same sum as `lambda_sum_pairwise`, reading the sequence once into a suffix automaton.
+fn lambda_sum_automaton(sequence: &[u32]) -> usize {
+    let n = sequence.len();
+    let mut automaton = SuffixAutomaton::with_capacity(n);
+    let repeated: usize = sequence[..n - 1]
+        .iter()
+        .map(|&symbol| automaton.push(symbol))
+        .sum();
+    n + repeated
 }
 
 /// Fano's inequality for predictability `p`, minus the entropy: zero at the maximum `p`.
@@ -164,4 +293,53 @@ pub fn trajectory_predictability_batch(
         n_unique_locations,
         n_steps,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Repeatable pseudo-random symbols below `alphabet`.
+    fn symbols(n: usize, alphabet: u64, seed: u64) -> Vec<u32> {
+        let mut state = seed;
+        (0..n)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((state >> 33) % alphabet) as u32
+            })
+            .collect()
+    }
+
+    #[test]
+    fn automaton_matches_the_pairwise_sum() {
+        for n in 2..90 {
+            for alphabet in [1, 2, 3, 5, 40, u64::from(u32::MAX)] {
+                for seed in 0..4 {
+                    let sequence = symbols(n, alphabet, seed);
+                    assert_eq!(
+                        lambda_sum_automaton(&sequence),
+                        lambda_sum_pairwise(&sequence),
+                        "n={n} alphabet={alphabet} {sequence:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn automaton_matches_the_pairwise_sum_on_long_repeats() {
+        let periodic: Vec<u32> = (0..600).map(|i| i % 7).collect();
+        let mut blocks = symbols(200, 30, 9);
+        blocks.extend_from_within(..);
+        blocks.extend(symbols(50, 30, 10));
+        blocks.extend_from_within(100..300);
+        for sequence in [periodic, blocks, vec![4; 500], symbols(2000, 4, 1)] {
+            assert_eq!(
+                lambda_sum_automaton(&sequence),
+                lambda_sum_pairwise(&sequence)
+            );
+        }
+    }
 }

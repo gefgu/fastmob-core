@@ -74,5 +74,8 @@ Other results:
 
 ### Performance
 
+- Real entropy and predictability read each sequence once into a suffix automaton instead of
+  comparing every pair of positions, so they take linear instead of quadratic time. The values are
+  the same.
 - `radius_of_gyration_checked_impl` measures distances with NumKong's SIMD Haversine (feature
   `numkong`); latitudes past 90 degrees or longitudes past 360 keep the scalar formula.
