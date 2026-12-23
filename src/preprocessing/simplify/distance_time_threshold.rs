@@ -56,8 +56,12 @@ pub fn min_time_delta_indices(times: &[f64], min_time_delta_s: f64) -> Vec<usize
 /// A streaming approximation of Douglas-Peucker.
 ///
 /// Points since the anchor are buffered. When one of them is farther than `max_distance_km` from
-/// the segment `anchor -> current point`, the point before the current one is kept, and the anchor
-/// moves to the current point. The first and last points are always kept.
+/// the segment `anchor -> current point`, the point before the current one is kept and becomes the
+/// anchor, so no dropped point is farther than that from the segment that replaces it. The first
+/// and last points are always kept.
+///
+/// This differs from MovingPandas, which keeps the point before the current one but measures on
+/// from the current one, and so can drop points beyond the tolerance.
 pub fn max_distance_indices(lats: &[f64], lngs: &[f64], max_distance_km: f64) -> Vec<usize> {
     let n = lats.len();
     if n == 0 {
@@ -79,7 +83,7 @@ pub fn max_distance_indices(lats: &[f64], lngs: &[f64], max_distance_km: f64) ->
             .any(|&p| point_to_segment_distance_km(p, anchor, current) > max_distance_km);
 
         if exceeds {
-            anchor = current;
+            anchor = coords[idx - 1];
             buffered.clear();
             keep_rows.push(idx - 1);
         }

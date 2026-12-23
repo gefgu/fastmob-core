@@ -1,6 +1,7 @@
 //! Line simplification.
 
 use fastmob_core::preprocessing::simplify::*;
+use fastmob_core::utils::haversine::{point_to_segment_distance_km, project_local_planar_km};
 use rand::Rng;
 
 use crate::common::{distance_km, rng};
@@ -94,6 +95,31 @@ fn time_ratio_simplification_bounds_the_time_synchronised_error() {
             );
             let error = distance_km(at, (lats[i], lngs[i]));
             assert!(error <= epsilon * 1.01, "point {i}: {error}");
+        }
+    }
+}
+
+#[test]
+fn max_distance_never_drops_a_point_farther_than_its_tolerance() {
+    let mut rng = rng(5);
+    let n = 2000;
+    let (mut lats, mut lngs) = (vec![48.0], vec![2.0]);
+    for i in 1..n {
+        lats.push(lats[i - 1] + rng.gen_range(-0.0015..0.0015));
+        lngs.push(lngs[i - 1] + rng.gen_range(-0.0022..0.0022));
+    }
+    let epsilon = 0.1;
+    let times: Vec<f64> = (0..n).map(|i| i as f64).collect();
+    let config = SimplifyConfig::new(SimplifyMethod::MaxDistance, epsilon, 0.0, 0.0);
+    let keep = simplify_trajectory_impl(&lats, &lngs, &times, &[(0, n)], &config);
+    let kept: Vec<usize> = (0..n).filter(|&i| keep[i]).collect();
+    assert!(kept.len() > 2 && kept.len() < n, "{}", kept.len());
+    // The distance the method measures, in its flat plane, to the segment that replaces a point.
+    let plane = project_local_planar_km(&lats, &lngs);
+    for pair in kept.windows(2) {
+        for i in pair[0] + 1..pair[1] {
+            let error = point_to_segment_distance_km(plane[i], plane[pair[0]], plane[pair[1]]);
+            assert!(error <= epsilon, "point {i}: {error}");
         }
     }
 }

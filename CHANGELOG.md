@@ -33,6 +33,11 @@ Entropy:
   rise by a few percent. scikit-mobility differs where the stretch at a position reaches the end
   of the data: it always treats it as a repeat.
 
+Simplification:
+
+- `max_distance` keeps every dropped point within its tolerance. It measured from a point after the
+  one it kept, so it could drop points well beyond it; it now keeps more points.
+
 Home detection:
 
 - With `start_night < end_night` the night window now covers only those hours: 1 to 5 means
