@@ -10,7 +10,7 @@
 
 use crate::utils::haversine::project_local_planar_km;
 
-use super::corridor::{farthest_feasible_index, for_each_feasible_end};
+use super::corridor::Corridor;
 
 /// Indices kept, with `epsilon_km` as the tolerance.
 pub fn imai_iri_indices(lats: &[f64], lngs: &[f64], epsilon_km: f64) -> Vec<usize> {
@@ -20,25 +20,21 @@ pub fn imai_iri_indices(lats: &[f64], lngs: &[f64], epsilon_km: f64) -> Vec<usiz
     }
 
     let coords = project_local_planar_km(lats, lngs);
-    let farthest_reach: Vec<usize> = (0..n - 1)
-        .map(|i| farthest_feasible_index(&coords, i, epsilon_km))
-        .collect();
+    let mut corridor = Corridor::new(&coords, epsilon_km);
+    let farthest_reach: Vec<usize> = (0..n - 1).map(|i| corridor.farthest(i)).collect();
 
     let mut path = vec![0usize];
     let mut anchor = 0usize;
 
     while anchor < n - 1 {
-        // `anchor + 1` is always feasible, so every jump moves on.
-        let mut best = anchor + 1;
-        let mut best_reach = 0;
-        for_each_feasible_end(&coords, anchor, epsilon_km, |end| {
-            // Nothing reaches past the last point, which therefore wins outright.
-            let reach = farthest_reach.get(end).copied().unwrap_or(n);
-            if reach > best_reach {
-                best = end;
-                best_reach = reach;
-            }
-        });
+        let limit = farthest_reach[anchor];
+        // Nothing reaches past the last point, which therefore wins outright. `anchor + 1` is
+        // always feasible, so every jump moves on.
+        let best = if limit == n - 1 {
+            limit
+        } else {
+            corridor.best_end(anchor, limit, |end| farthest_reach[end])
+        };
 
         path.push(best);
         anchor = best;

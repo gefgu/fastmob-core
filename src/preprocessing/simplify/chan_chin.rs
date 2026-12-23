@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 
 use crate::utils::haversine::project_local_planar_km;
 
-use super::corridor::farthest_feasible_index;
+use super::corridor::Corridor;
 
 /// The greedy walk from the first to the last index.
 fn forward_wedge_path(coords: &[(f64, f64)], tolerance: f64) -> Vec<usize> {
@@ -23,10 +23,11 @@ fn forward_wedge_path(coords: &[(f64, f64)], tolerance: f64) -> Vec<usize> {
         return vec![0];
     }
 
+    let mut corridor = Corridor::new(coords, tolerance);
     let mut path = vec![0usize];
     let mut anchor = 0usize;
     while anchor < n - 1 {
-        let next = farthest_feasible_index(coords, anchor, tolerance);
+        let next = corridor.farthest(anchor);
         path.push(next);
         anchor = next;
     }

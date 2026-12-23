@@ -40,7 +40,8 @@ Simplification:
 
 - Chan-Chin, Imai-Iri and `farthest_feasible_index` only accept a segment if every point it
   skips is within the tolerance. Results change wherever a point was out of bounds: more points
-  are kept, and both methods are slower on dense data.
+  are kept. Moving traces can take up to about 2.5 times as long as in 0.3.0; long stops are
+  faster than in 0.3.0.
 
 Other results:
 
