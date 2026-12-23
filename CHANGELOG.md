@@ -76,7 +76,7 @@ Other results:
 - `DailyMotifOptions::carry_over_previous_night` (off by default) and the
   `compute_daily_motifs_*_with_options` functions, to start a day where the previous night was
   spent.
-- Kernels that read rows already grouped by user without an index: the `measures::individual::checked`
+- Kernels that read rows already grouped by user without an index: the `measures::individual::try_presorted`
   module (jump lengths, total and maximum distance, radius of gyration, mean square
   displacement), which return `None` when a coordinate is not finite or time goes backwards, and
   `uncorrelated_entropy_presorted_impl`.
@@ -109,7 +109,7 @@ Other results:
 - Real entropy and predictability read each sequence once into a suffix automaton instead of
   comparing every pair of positions, so they take linear instead of quadratic time. (What they
   return changed; see Behaviour changes.)
-- `radius_of_gyration_checked_impl` measures distances with NumKong's SIMD Haversine (feature
+- `radius_of_gyration_try_presorted_impl` measures distances with NumKong's SIMD Haversine (feature
   `numkong`); latitudes past 90 degrees or longitudes past 360 keep the scalar formula. Each
   user's centre of mass is still summed in row order, so that the radius of a user who barely
   moves does not change.

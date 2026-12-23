@@ -106,7 +106,7 @@ pub type JumpLengths = (Vec<usize>, Vec<usize>, Vec<f64>);
 
 /// [`jump_lengths_presorted_impl`](super::jump_lengths::jump_lengths_presorted_impl) that checks
 /// the rows: `None` if they do not qualify (see the module docs).
-pub fn jump_lengths_checked_impl(
+pub fn jump_lengths_try_presorted_impl(
     latitudes: &[f64],
     longitudes: &[f64],
     timestamps: &[i64],
@@ -162,7 +162,7 @@ fn fold_jumps(
 
 /// [`total_distance_presorted_impl`](super::total_distance::total_distance_presorted_impl) that
 /// checks the rows: `None` if they do not qualify (see the module docs).
-pub fn total_distance_checked_impl(
+pub fn total_distance_try_presorted_impl(
     latitudes: &[f64],
     longitudes: &[f64],
     timestamps: &[i64],
@@ -182,7 +182,7 @@ pub fn total_distance_checked_impl(
 
 /// [`maximum_distance_impl`](super::maximum_distance::maximum_distance_impl) that checks the
 /// rows: `None` if they do not qualify (see the module docs).
-pub fn maximum_distance_checked_impl(
+pub fn maximum_distance_try_presorted_impl(
     latitudes: &[f64],
     longitudes: &[f64],
     timestamps: &[i64],
@@ -227,7 +227,7 @@ fn finite_sum(values: &[f64]) -> Option<f64> {
 /// Each user's centre of mass is summed in row order, as in the kernels that take checked rows:
 /// for a user who barely moves, the radius is no larger than the rounding of that sum, so adding
 /// it up in pieces would change the result. Only the squared distances are added piece by piece.
-pub fn radius_of_gyration_checked_impl(
+pub fn radius_of_gyration_try_presorted_impl(
     latitudes: &[f64],
     longitudes: &[f64],
     ends: &[usize],
@@ -298,7 +298,7 @@ pub fn radius_of_gyration_checked_impl(
 ///
 /// [`mean_square_displacement_indexed_impl`]:
 ///     crate::measures::collective::square_displacement::mean_square_displacement_indexed_impl
-pub fn mean_square_displacement_checked_impl(
+pub fn mean_square_displacement_try_presorted_impl(
     latitudes: &[f64],
     longitudes: &[f64],
     timestamps: &[i64],
@@ -422,7 +422,7 @@ mod tests {
     fn agrees_with_the_kernels_that_take_checked_rows() {
         let (lats, lngs, times, ends) = rows(&LENGTHS);
 
-        let jumps = jump_lengths_checked_impl(&lats, &lngs, &times, &ends)
+        let jumps = jump_lengths_try_presorted_impl(&lats, &lngs, &times, &ends)
             .unwrap()
             .unwrap();
         let expected = jump_lengths_presorted_impl(&lats, &lngs, &ends).unwrap();
@@ -430,7 +430,7 @@ mod tests {
         assert_eq!(jumps.1, expected.1);
         assert_close(&jumps.2, &expected.2);
 
-        let totals = total_distance_checked_impl(&lats, &lngs, &times, &ends)
+        let totals = total_distance_try_presorted_impl(&lats, &lngs, &times, &ends)
             .unwrap()
             .unwrap();
         assert_close(
@@ -438,7 +438,7 @@ mod tests {
             &total_distance_presorted_impl(&lats, &lngs, &ends).unwrap(),
         );
 
-        let longest = maximum_distance_checked_impl(&lats, &lngs, &times, &ends)
+        let longest = maximum_distance_try_presorted_impl(&lats, &lngs, &times, &ends)
             .unwrap()
             .unwrap();
         assert_close(
@@ -446,7 +446,7 @@ mod tests {
             &maximum_distance_impl(&lats, &lngs, &ends).unwrap(),
         );
 
-        let (radii, validity) = radius_of_gyration_checked_impl(&lats, &lngs, &ends)
+        let (radii, validity) = radius_of_gyration_try_presorted_impl(&lats, &lngs, &ends)
             .unwrap()
             .unwrap();
         let expected = radius_of_gyration_presorted_impl(&lats, &lngs, &ends);
@@ -457,16 +457,16 @@ mod tests {
     /// Which of the four kernels accept the rows.
     fn accepted(lats: &[f64], lngs: &[f64], times: &[i64], ends: &[usize]) -> [bool; 4] {
         [
-            jump_lengths_checked_impl(lats, lngs, times, ends)
+            jump_lengths_try_presorted_impl(lats, lngs, times, ends)
                 .unwrap()
                 .is_some(),
-            total_distance_checked_impl(lats, lngs, times, ends)
+            total_distance_try_presorted_impl(lats, lngs, times, ends)
                 .unwrap()
                 .is_some(),
-            maximum_distance_checked_impl(lats, lngs, times, ends)
+            maximum_distance_try_presorted_impl(lats, lngs, times, ends)
                 .unwrap()
                 .is_some(),
-            radius_of_gyration_checked_impl(lats, lngs, ends)
+            radius_of_gyration_try_presorted_impl(lats, lngs, ends)
                 .unwrap()
                 .is_some(),
         ]
@@ -528,10 +528,10 @@ mod tests {
     #[test]
     fn rejects_columns_and_ends_that_do_not_match() {
         let (lats, lngs, times, _) = rows(&[3]);
-        assert!(jump_lengths_checked_impl(&lats, &lngs[1..], &times, &[3]).is_err());
-        assert!(total_distance_checked_impl(&lats, &lngs, &times[1..], &[3]).is_err());
-        assert!(maximum_distance_checked_impl(&lats, &lngs, &times, &[4]).is_err());
-        assert!(radius_of_gyration_checked_impl(&lats, &lngs, &[2, 1]).is_err());
+        assert!(jump_lengths_try_presorted_impl(&lats, &lngs[1..], &times, &[3]).is_err());
+        assert!(total_distance_try_presorted_impl(&lats, &lngs, &times[1..], &[3]).is_err());
+        assert!(maximum_distance_try_presorted_impl(&lats, &lngs, &times, &[4]).is_err());
+        assert!(radius_of_gyration_try_presorted_impl(&lats, &lngs, &[2, 1]).is_err());
     }
 
     #[test]
@@ -545,7 +545,7 @@ mod tests {
             .map(|row| 116.319236 + 9e-8 * (row as f64 * 1.3).cos())
             .collect();
         for ends in [vec![n], vec![3, 2 * PIECE + 7, n]] {
-            let (radii, _) = radius_of_gyration_checked_impl(&lats, &lngs, &ends)
+            let (radii, _) = radius_of_gyration_try_presorted_impl(&lats, &lngs, &ends)
                 .unwrap()
                 .unwrap();
             assert_close(
@@ -590,7 +590,7 @@ mod tests {
                     Some(&valid),
                 )
                 .unwrap();
-                let actual = mean_square_displacement_checked_impl(
+                let actual = mean_square_displacement_try_presorted_impl(
                     &lats,
                     &lngs,
                     &times,
@@ -609,7 +609,7 @@ mod tests {
     fn mean_square_displacement_rejects_disorder_null_times_and_bad_input() {
         let (lats, lngs, times, ends) = rows(&[3, PIECE + 3]);
         let run = |times: &[i64], ends: &[usize], ticks| {
-            mean_square_displacement_checked_impl(&lats, &lngs, times, ticks, ends, 1.0, None)
+            mean_square_displacement_try_presorted_impl(&lats, &lngs, times, ticks, ends, 1.0, None)
         };
         assert!(run(&times, &ends, 1).unwrap().is_some());
         for row in [2, 3 + PIECE + 1] {
@@ -623,7 +623,7 @@ mod tests {
         assert!(run(&times, &ends, 60).is_err());
         assert!(run(&times[1..], &ends, 1).is_err());
         assert_eq!(
-            mean_square_displacement_checked_impl(&[], &[], &[], 1, &[], 1.0, None).unwrap(),
+            mean_square_displacement_try_presorted_impl(&[], &[], &[], 1, &[], 1.0, None).unwrap(),
             Some(0.0)
         );
     }
