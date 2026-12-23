@@ -71,6 +71,9 @@ Other results:
   `radius_of_gyration_grouped_impl` and `number_of_visits_grouped_impl`.
 - `string_run_boundaries` and `grouped_string_run_boundaries`: the runs of equal values of a
   string column, from its offsets and data.
+- `network::segment_search`: `project_onto_segment` and `SegmentIndex`, a packed R-tree that
+  finds the straight road segments within a radius of a point, exactly as measuring every
+  segment does.
 
 ### Performance
 
