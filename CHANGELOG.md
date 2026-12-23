@@ -26,6 +26,9 @@ Input checks:
   value in release builds (debug builds panic).
 - `h3_connected_components` words the mask-length error like the other functions.
 - The `k_radius_of_gyration*` functions return an error for `k == 0` instead of a radius of 0.
+- The EPR, Ditras, GeoSim and STS-EPR simulators return an error for a starting location that is not a row of the
+  locations, instead of clamping it to the first or last one.
+- `markov_fit_indexed` returns an error for ends that are reversed or past the indices, instead of panicking.
 
 Entropy:
 

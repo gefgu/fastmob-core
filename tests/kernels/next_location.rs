@@ -102,3 +102,11 @@ fn bad_input_is_rejected() {
     let error = markov_fit_indexed(&many, &indices, &[many.len()], &config);
     assert!(error.err().unwrap().contains("u16"));
 }
+
+#[test]
+fn markov_fit_rejects_ends_that_are_reversed_or_past_the_indices() {
+    let config = NextLocationConfig::new(1, true);
+    for ends in [&[2, 1, 3][..], &[9]] {
+        assert!(markov_fit_indexed(&[1, 2, 3], &[0, 1, 2], ends, &config).is_err());
+    }
+}

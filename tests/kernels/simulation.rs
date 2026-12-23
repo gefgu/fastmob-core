@@ -150,12 +150,12 @@ fn epr(
 
 #[test]
 fn epr_agents_move_between_places_at_increasing_times() {
-    let starts = [2, 5, 100];
+    let starts = [2, 5, 3];
     let result = epr(1.0, -2.0, 3, Some(&starts));
     assert_eq!(result, epr(1.0, -2.0, 3, Some(&starts)));
     assert_eq!(result, in_pool(1, || epr(1.0, -2.0, 3, Some(&starts))));
     for (agent, track) in visits(&result, 3).iter().enumerate() {
-        assert_eq!(track[0], (starts[agent].min(5) as usize, 1000));
+        assert_eq!(track[0], (starts[agent] as usize, 1000));
         assert!(track.len() > 20);
         for pair in track.windows(2) {
             // At least xmin = 1 hour apart, and never to the place already there.
@@ -209,6 +209,10 @@ fn epr_input_is_validated() {
     };
     assert!(run(&LNGS[..2], 1, None).is_err());
     assert!(run(&LNGS, 2, Some(&[0][..])).is_err());
+    // A start is a row of the locations.
+    assert!(run(&LNGS, 1, Some(&[-1][..])).is_err());
+    assert!(run(&LNGS, 1, Some(&[6][..])).is_err());
+    assert!(run(&LNGS, 1, Some(&[5][..])).is_ok());
     assert!(run(&LNGS, 0, None).unwrap().0.is_empty());
 }
 
@@ -230,7 +234,7 @@ fn diary(agents: usize, abstract_locs: &[i32]) -> (Vec<i64>, Vec<i32>, Vec<usize
 fn ditras_follows_the_diary_between_home_and_away() {
     let abstract_locs = [1, 1, 0, 2, 0, 3, 1, 1, 1, 1, 0, 2, 1];
     let (times, locs, starts, ends) = diary(3, &abstract_locs);
-    let homes = [0, 3, 99];
+    let homes = [0, 3, 5];
     for rho in [0.0, 1.0] {
         let run = || {
             simulate_ditras_agents_impl(
@@ -258,7 +262,7 @@ fn ditras_follows_the_diary_between_home_and_away() {
         let result = run();
         assert_eq!(result, in_pool(1, run));
         for (agent, track) in visits(&result, 3).iter().enumerate() {
-            let home = homes[agent].min(5);
+            let home = homes[agent];
             assert_eq!(track.len(), abstract_locs.len() + 1);
             assert_eq!(track[0], (home, 0));
             for (k, &(place, time)) in track.iter().enumerate().skip(1) {
@@ -576,4 +580,76 @@ fn geosim_input_is_validated() {
     assert!(run(1, &[0, 0]).is_err());
     assert!(run(6, &[0]).is_err());
     close(run(6, &[0, 0]).unwrap().0.len() as f64, 1.0);
+}
+
+#[test]
+fn every_simulator_rejects_a_start_outside_the_locations() {
+    let (times, locs, starts, ends) = diary(1, &[1, 0]);
+    let neighbor_starts = [0, 0];
+    let outside: &[usize] = &[6];
+    let geosim = simulate_geosim_impl(
+        &LATS,
+        &LNGS,
+        &neighbor_starts,
+        &[],
+        0.6,
+        0.21,
+        0.0,
+        0.8,
+        17.0,
+        1.0,
+        0,
+        10 * HOUR,
+        HOUR,
+        HOUR,
+        1,
+        Some(1),
+        Some(outside),
+    );
+    let ditras = simulate_ditras_agents_impl(
+        &LATS,
+        &LNGS,
+        &MASS,
+        &times,
+        &locs,
+        &starts,
+        &ends,
+        "power_law",
+        -2.0,
+        1.0,
+        1.0,
+        0.6,
+        0.0,
+        0,
+        10 * HOUR,
+        1,
+        Some(1),
+        Some(outside),
+    );
+    let sts_epr = simulate_sts_epr_impl(
+        &LATS,
+        &LNGS,
+        &MASS,
+        &[0.0; 36],
+        &neighbor_starts,
+        &[],
+        &times,
+        &locs,
+        &starts,
+        &ends,
+        0.6,
+        0.21,
+        0.0,
+        0,
+        10 * HOUR,
+        HOUR,
+        HOUR,
+        1,
+        Some(1),
+        Some(outside),
+        false,
+    );
+    for error in [geosim.err(), ditras.err(), sts_epr.err()] {
+        assert!(error.expect("an error").contains("starting_locs"));
+    }
 }

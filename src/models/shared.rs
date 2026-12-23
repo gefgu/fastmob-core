@@ -178,6 +178,20 @@ pub(crate) fn estimate_records_per_agent(start_ts: i64, end_ts: i64, xmin: f64) 
     ((duration_h / xmin).ceil() as usize + 2).clamp(2, 4096)
 }
 
+/// Errors if a starting location is not a row of the `n_locations` locations.
+pub(crate) fn validate_starting_locs<T: TryInto<usize> + Copy>(
+    starts: Option<&[T]>,
+    n_locations: usize,
+) -> Result<(), String> {
+    let inside = |&start: &T| start.try_into().is_ok_and(|start| start < n_locations);
+    match starts {
+        Some(values) if !values.iter().all(inside) => Err(format!(
+            "starting_locs must be row positions in the {n_locations} locations"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Errors if explicit starting locations are given but there are fewer than `n_agents`.
 pub(crate) fn validate_starting_locs_length(
     starts: Option<&[i64]>,

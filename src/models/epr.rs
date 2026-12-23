@@ -10,7 +10,8 @@ use crate::constants::SECONDS_PER_HOUR;
 use crate::models::od::{CachedGravityOdRows, validate_equal_lengths};
 use crate::models::shared::{
     cdf_choice, clear_visits, derive_agent_seed, draw_tpl, estimate_records_per_agent,
-    record_visit, sample_tpl_rng, validate_starting_locs_length, weighted_choice_excluding,
+    record_visit, sample_tpl_rng, validate_starting_locs, validate_starting_locs_length,
+    weighted_choice_excluding,
 };
 
 /// `(agent ids, latitudes, longitudes, timestamps in seconds)`, agent ids starting at 1.
@@ -141,6 +142,7 @@ pub fn simulate_epr_agents_from_cached_od_impl(
     if n == 0 || n_agents == 0 {
         return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
     }
+    validate_starting_locs(starting_locs_slice, n)?;
     let master_seed = master_seed.unwrap_or_else(rand::random);
 
     let od_rows = CachedGravityOdRows::new(
@@ -174,7 +176,7 @@ pub fn simulate_epr_agents_from_cached_od_impl(
                 let seed = derive_agent_seed(master_seed, agent, 0);
                 let sl =
                     match starting_locs_slice {
-                        Some(starts) => (starts[agent].max(0) as usize).min(n - 1),
+                        Some(starts) => starts[agent] as usize,
                         None => {
                             let mut start_rng = Xoshiro256PlusPlus::seed_from_u64(
                                 derive_agent_seed(master_seed, agent, 1),

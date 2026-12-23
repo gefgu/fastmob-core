@@ -11,7 +11,7 @@ use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::constants::SECONDS_PER_HOUR;
-use crate::models::shared::{derive_agent_seed, sample_tpl_rng};
+use crate::models::shared::{derive_agent_seed, sample_tpl_rng, validate_starting_locs};
 
 /// `(agent ids, latitudes, longitudes, timestamps in seconds)`, agent ids starting at 1.
 type GeoSimResult = Result<(Vec<i64>, Vec<f64>, Vec<f64>, Vec<i64>), String>;
@@ -463,6 +463,7 @@ pub fn simulate_geosim_impl(
     if n_locations < 2 {
         return Err("need at least 2 locations".to_string());
     }
+    validate_starting_locs(starting_locs, n_locations)?;
     if neighbor_starts.len() != n_agents + 1 {
         return Err(format!(
             "neighbor_starts must have length n_agents+1={}, got {}",
@@ -494,7 +495,7 @@ pub fn simulate_geosim_impl(
 
     for (i, agent) in agents.iter_mut().enumerate() {
         let loc = match starting_locs {
-            Some(sl) if i < sl.len() => sl[i].min(n_locations - 1),
+            Some(sl) if i < sl.len() => sl[i],
             _ => {
                 let mut rng =
                     Xoshiro256PlusPlus::seed_from_u64(derive_agent_seed(master_seed, i, 1));

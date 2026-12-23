@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::models::od::{CachedGravityOdRows, validate_equal_lengths};
 use crate::models::shared::{
     cdf_choice, clear_visits, collect_row_candidates, derive_agent_seed, record_visit,
-    sample_allowed_from_row, weighted_choice_excluding,
+    sample_allowed_from_row, validate_starting_locs, weighted_choice_excluding,
 };
 
 /// `(agent ids, latitudes, longitudes, timestamps in seconds)`, agent ids starting at 1.
@@ -301,6 +301,7 @@ pub fn simulate_ditras_agents_impl(
             "starting_locs must have at least {n_agents} entries"
         ));
     }
+    validate_starting_locs(starting_locs, n)?;
     for agent in 0..n_agents {
         if diary_starts[agent] > diary_ends[agent] || diary_ends[agent] > diary_timestamps.len() {
             return Err("diary ranges must be ordered and within diary_timestamps".to_string());
@@ -357,7 +358,7 @@ pub fn simulate_ditras_agents_impl(
             |state, (agent, output)| {
                 let seed = derive_agent_seed(master_seed, agent, 0);
                 let home = match starting_locs {
-                    Some(sl) => sl[agent].min(n - 1),
+                    Some(sl) => sl[agent],
                     None => {
                         let mut rng = Xoshiro256PlusPlus::seed_from_u64(derive_agent_seed(
                             master_seed,

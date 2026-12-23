@@ -14,7 +14,9 @@ use crate::models::geosim::{
     make_individual_return, make_social_action,
 };
 use crate::models::od::CachedGravityOdRows;
-use crate::models::shared::{collect_row_candidates, derive_agent_seed, sample_allowed_from_row};
+use crate::models::shared::{
+    collect_row_candidates, derive_agent_seed, sample_allowed_from_row, validate_starting_locs,
+};
 
 /// `(agent ids, latitudes, longitudes, timestamps in seconds)`, agent ids starting at 1.
 type StsEprResult = Result<(Vec<i64>, Vec<f64>, Vec<f64>, Vec<i64>), String>;
@@ -255,6 +257,7 @@ pub fn simulate_sts_epr_impl(
     if n_locations < 3 {
         return Err("need at least 3 locations".to_string());
     }
+    validate_starting_locs(starting_locs, n_locations)?;
     if !distances.is_empty() && distances.len() != n_locations * n_locations {
         return Err(format!(
             "distances must be empty or have length n_locations*n_locations={}, got {}",
@@ -323,7 +326,7 @@ pub fn simulate_sts_epr_impl(
     // Starting places are drawn from each agent's simulation RNG.
     for (i, agent) in agents.iter_mut().enumerate() {
         let loc = match starting_locs {
-            Some(sl) if i < sl.len() => sl[i].min(n_locations - 1),
+            Some(sl) if i < sl.len() => sl[i],
             _ => pick_starting_loc(
                 relevances,
                 &mut par_data[i].rng,

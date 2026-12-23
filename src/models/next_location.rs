@@ -17,6 +17,7 @@
 //! transitions are short lists searched linearly, since people rarely have more than a handful
 //! of next places per context. A user with more than 65,536 distinct locations is an error.
 
+use crate::utils::helpers::validate_indexed_ends;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
@@ -148,11 +149,7 @@ pub fn markov_fit_indexed(
     ends: &[usize],
     config: &NextLocationConfig,
 ) -> Result<Vec<MarkovLocationModel>, String> {
-    for &idx in sorted_indices {
-        if idx >= location_codes.len() {
-            return Err("index must be within location_codes bounds".to_string());
-        }
-    }
+    validate_indexed_ends(location_codes.len(), sorted_indices, ends)?;
     (0..ends.len())
         .into_par_iter()
         .map(|i| {
