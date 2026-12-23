@@ -66,6 +66,24 @@ pub fn number_of_visits_indexed_impl(
         .collect())
 }
 
+/// [`number_of_visits_indexed_impl`] without an index: the number of rows of each code below
+/// `num_groups`, not counting null rows.
+pub fn number_of_visits_grouped_impl(
+    codes: &[u32],
+    num_groups: usize,
+    valid_rows: Option<&[bool]>,
+) -> Result<Vec<u64>, String> {
+    validate_mask(valid_rows, codes.len(), "values")?;
+    let mut counts = vec![0u64; num_groups];
+    for (row, &code) in codes.iter().enumerate() {
+        let count = counts
+            .get_mut(code as usize)
+            .ok_or_else(|| "uid code must be less than num_groups".to_string())?;
+        *count += u64::from(valid_rows.is_none_or(|valid| valid[row]));
+    }
+    Ok(counts)
+}
+
 /// Distinct locations in each `(start, end)` range. Coordinates must be finite.
 pub fn number_of_locations_impl(
     latitudes: &[f64],
@@ -116,4 +134,25 @@ pub fn number_of_locations_indexed_impl(
             count_distinct(latitudes, longitudes, rows.len(), valid)
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouped_visits_count_the_rows_of_each_code() {
+        let codes = [1, 0, 1, 2, 1];
+        assert_eq!(
+            number_of_visits_grouped_impl(&codes, 4, None),
+            Ok(vec![1, 3, 1, 0])
+        );
+        let valid = [true, false, false, true, true];
+        assert_eq!(
+            number_of_visits_grouped_impl(&codes, 3, Some(&valid)),
+            Ok(vec![0, 2, 1])
+        );
+        assert!(number_of_visits_grouped_impl(&codes, 2, None).is_err());
+        assert!(number_of_visits_grouped_impl(&codes, 3, Some(&[true])).is_err());
+    }
 }
