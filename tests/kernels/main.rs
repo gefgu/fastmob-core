@@ -7,6 +7,7 @@ mod cleaning;
 mod collective;
 mod common;
 mod entropy;
+mod fitting;
 mod flows;
 mod grouping;
 mod helpers;

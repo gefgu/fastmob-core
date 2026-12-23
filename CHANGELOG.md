@@ -90,6 +90,9 @@ Other results:
 
 ### Performance
 
+- New `measures::fitting::distance_distribution`: the maximum-likelihood search for distance
+  distributions, with a vectorised logarithm (`fearless_simd`) and individual values summed on
+  several threads.
 - Location frequency, frequency and recency rank, number of locations, home location, k-radius of
   gyration and the individual mobility network group each user's rows by sorting them instead of
   hashing into a table sized for every row, sort one long user on several threads, and build their
@@ -104,8 +107,8 @@ Other results:
   into the output columns. Long trajectories smooth about four times faster; the values are the
   same.
 - Real entropy and predictability read each sequence once into a suffix automaton instead of
-  comparing every pair of positions, so they take linear instead of quadratic time. The values are
-  the same.
+  comparing every pair of positions, so they take linear instead of quadratic time. (What they
+  return changed; see Behaviour changes.)
 - `radius_of_gyration_checked_impl` measures distances with NumKong's SIMD Haversine (feature
   `numkong`); latitudes past 90 degrees or longitudes past 360 keep the scalar formula. Each
   user's centre of mass is still summed in row order, so that the radius of a user who barely

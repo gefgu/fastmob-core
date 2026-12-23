@@ -72,7 +72,7 @@ pub fn run_boundaries<T: PartialEq + Sync>(values: &[T]) -> (Vec<u64>, Vec<u64>)
 }
 
 /// Detected once because probing the CPU is slow.
-static SIMD_LEVEL: OnceLock<Level> = OnceLock::new();
+pub(crate) static SIMD_LEVEL: OnceLock<Level> = OnceLock::new();
 
 /// Rows per rayon task in [`run_boundaries_i64`].
 const SIMD_SCAN_CHUNK: usize = 1 << 16;
