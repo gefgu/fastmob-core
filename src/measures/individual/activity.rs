@@ -86,7 +86,8 @@ pub fn daily_activity_percentages(
             for bin in start_bin..n_bins {
                 counts[offset + bin] += 1;
             }
-            for bin in 0..=end_bin {
+            // An end in the start's own bin, at an earlier minute, covers that bin only once.
+            for bin in 0..(end_bin + 1).min(start_bin) {
                 counts[offset + bin] += 1;
             }
         } else {
@@ -133,6 +134,17 @@ mod tests {
         assert_eq!(result[0], 100.0);
         assert_eq!(result[1], 100.0);
         assert!(result[2].is_nan());
+    }
+
+    #[test]
+    fn a_near_day_long_stay_counts_once_in_its_start_bin() {
+        // 00:05 to 00:01 the next day covers all 144 bins; a second activity fills bin 0 once.
+        let result =
+            daily_activity_percentages(&[0, 1], &[5, 0], &[1, 9], &[true, true], 2, 10).unwrap();
+        assert_eq!(result[0], 50.0);
+        assert_eq!(result[144], 50.0);
+        assert_eq!(result[1], 100.0);
+        assert_eq!(result[143], 100.0);
     }
 
     #[test]

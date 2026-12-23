@@ -54,6 +54,8 @@ Other results:
 
 ### Fixes
 
+- `daily_activity_percentages` counts a stay of almost 24 hours once, not twice, in the bin it
+  starts and ends in.
 - `gravity_matrix_impl` returns an empty matrix for no locations instead of panicking.
 
 ### Added
