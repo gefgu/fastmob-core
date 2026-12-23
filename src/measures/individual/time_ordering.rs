@@ -136,6 +136,123 @@ pub fn run_boundaries_i64(values: &[i64]) -> (Vec<u64>, Vec<u64>) {
     (starts, ends)
 }
 
+/// Rows compared at once by [`string_boundaries`].
+const STRING_BLOCK: usize = 64;
+
+/// Row `row` of a string column given as `offsets` and `data`.
+fn string_at<'a, O: Copy + Into<i64>>(offsets: &[O], data: &'a [u8], row: usize) -> &'a [u8] {
+    &data[offsets[row].into() as usize..offsets[row + 1].into() as usize]
+}
+
+/// Pushes every row `j` in `lo..hi` (`lo >= 1`) that differs from row `j - 1`.
+///
+/// Changes are rare, so a block of equally long strings is first compared to itself one row
+/// earlier in a single `memcmp`, which the C library vectorizes.
+fn string_boundaries<O: Copy + Into<i64>>(
+    offsets: &[O],
+    data: &[u8],
+    lo: usize,
+    hi: usize,
+    out: &mut Vec<u64>,
+) {
+    let offset = |row: usize| offsets[row].into() as usize;
+    for first in (lo..hi).step_by(STRING_BLOCK) {
+        let end = hi.min(first + STRING_BLOCK);
+        let width = offset(first) - offset(first - 1);
+        let equally_long = (first..end).fold(true, |ok, row| {
+            ok & (offset(row + 1) - offset(row) == width)
+        });
+        if equally_long
+            && data[offset(first - 1)..offset(end) - width] == data[offset(first)..offset(end)]
+        {
+            continue;
+        }
+        for row in first..end {
+            if string_at(offsets, data, row - 1) != string_at(offsets, data, row) {
+                out.push(row as u64);
+            }
+        }
+    }
+}
+
+/// The rows in `from..to` that start a run, found in parallel.
+fn string_run_starts_within<O: Copy + Into<i64> + Sync>(
+    offsets: &[O],
+    data: &[u8],
+    from: usize,
+    to: usize,
+) -> Vec<u64> {
+    let chunks: Vec<Vec<u64>> = (from..to)
+        .into_par_iter()
+        .step_by(SIMD_SCAN_CHUNK)
+        .map(|chunk| {
+            let mut starts = Vec::new();
+            // Row 0 starts the first run and has no predecessor.
+            if chunk == 0 {
+                starts.push(0);
+            }
+            let end = to.min(chunk + SIMD_SCAN_CHUNK);
+            string_boundaries(offsets, data, chunk.max(1), end, &mut starts);
+            starts
+        })
+        .collect();
+    chunks.concat()
+}
+
+fn ends_of_runs(starts: &[u64], n: usize) -> Vec<u64> {
+    let mut ends = starts.get(1..).unwrap_or_default().to_vec();
+    if n > 0 {
+        ends.push(n as u64);
+    }
+    ends
+}
+
+/// [`run_boundaries`] of a string or binary column: row `i` is `data[offsets[i]..offsets[i + 1]]`,
+/// so there is one more offset than rows.
+///
+/// # Panics
+///
+/// If an offset is past the end of `data` or smaller than the one before it.
+pub fn string_run_boundaries<O: Copy + Into<i64> + Sync>(
+    offsets: &[O],
+    data: &[u8],
+) -> (Vec<u64>, Vec<u64>) {
+    let n = offsets.len().saturating_sub(1);
+    let starts = string_run_starts_within(offsets, data, 0, n);
+    let ends = ends_of_runs(&starts, n);
+    (starts, ends)
+}
+
+/// [`string_run_boundaries`] of a grouped column: `None` if a value starts two runs. Returns at
+/// the first repeat, so an ungrouped column costs little.
+///
+/// # Panics
+///
+/// As [`string_run_boundaries`].
+pub fn grouped_string_run_boundaries<O: Copy + Into<i64> + Sync>(
+    offsets: &[O],
+    data: &[u8],
+) -> Option<(Vec<u64>, Vec<u64>)> {
+    let n = offsets.len().saturating_sub(1);
+    let mut seen = FxHashSet::default();
+    let mut starts: Vec<u64> = Vec::new();
+    let (mut from, mut batch) = (0usize, 256usize);
+    while from < n {
+        let to = n.min(from + batch);
+        for start in string_run_starts_within(offsets, data, from, to) {
+            if !seen.insert(string_at(offsets, data, start as usize)) {
+                return None;
+            }
+            starts.push(start);
+        }
+        from = to;
+        // Probe a short prefix first, then use larger parallel scans for long runs.
+        batch = (batch * 8).min(1 << 22);
+    }
+    let ends = ends_of_runs(&starts, n);
+    Some((starts, ends))
+}
+
 /// `true` if the column is grouped: no value starts two runs. `starts` come from
 /// [`run_boundaries`].
 pub fn runs_are_grouped<T: std::hash::Hash + Eq>(values: &[T], starts: &[u64]) -> bool {
@@ -684,6 +801,72 @@ mod tests {
         let atomics = zeroed_atomic_u64(3);
         atomics[1].store(u64::MAX, Ordering::Relaxed);
         assert_eq!(atomics_into_u64(atomics), [0, u64::MAX, 0]);
+    }
+
+    fn string_column(values: &[String]) -> (Vec<i64>, Vec<u8>) {
+        let mut offsets = vec![0];
+        let mut data = Vec::new();
+        for value in values {
+            data.extend_from_slice(value.as_bytes());
+            offsets.push(data.len() as i64);
+        }
+        (offsets, data)
+    }
+
+    #[test]
+    fn string_runs_are_those_of_the_values() {
+        // Runs of equally long values, of values of different lengths that share prefixes, and
+        // empty ones, long enough to cross blocks and chunks.
+        let mut values = Vec::new();
+        for (user, length) in [1, 63, 64, 65, 200_000, 3, 1, 128, 70_000]
+            .into_iter()
+            .enumerate()
+        {
+            values.extend(std::iter::repeat_n(format!("user_{user:02}"), length));
+        }
+        values.extend(["", "", "a", "ab", "ab", "a", "b", "ba", "", ""].map(String::from));
+        values.extend((0..300).map(|i| format!("{}", i / 7)));
+        for n in [0, 1, 2, 70, values.len()] {
+            let values = &values[..n];
+            let (offsets, data) = string_column(values);
+            assert_eq!(
+                string_run_boundaries(&offsets, &data),
+                run_boundaries(values),
+                "{n}"
+            );
+        }
+        // A slice of a column keeps offsets into the whole buffer.
+        let (offsets, data) = string_column(&values);
+        assert_eq!(
+            string_run_boundaries(&offsets[100..5000], &data),
+            run_boundaries(&values[100..4999])
+        );
+    }
+
+    #[test]
+    fn grouped_string_runs_reject_a_value_that_comes_back() {
+        let user = |i: usize| format!("u{}", i / 1000);
+        let grouped: Vec<String> = (0..50_000).map(user).collect();
+        let (offsets, data) = string_column(&grouped);
+        assert_eq!(
+            grouped_string_run_boundaries(&offsets, &data),
+            Some(run_boundaries(&grouped))
+        );
+        // Back again within the first batch, and many batches later.
+        for row in [2000, 49_999] {
+            let mut ungrouped = grouped.clone();
+            ungrouped[row] = user(0);
+            let (offsets, data) = string_column(&ungrouped);
+            assert_eq!(
+                grouped_string_run_boundaries(&offsets, &data),
+                None,
+                "{row}"
+            );
+        }
+        assert_eq!(
+            grouped_string_run_boundaries::<i32>(&[0], &[]),
+            Some((vec![], vec![]))
+        );
     }
 
     #[test]
