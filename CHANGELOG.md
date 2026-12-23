@@ -7,6 +7,8 @@ error cases differ too, and some calls need a type written out: the timed kernel
 longer infer the type of an empty literal or of a `collect()` passed straight in, as in
 `waiting_times_impl(&[], &[])` or `real_entropy_users(ids.collect(), ranges, false)`.
 
+The minimum Rust version is 1.94. 1.90 was declared before, but the `h3o` dependency does not compile on it.
+
 ### Removed
 
 Each had a counterpart that is kept, or was a step only its own tests used.
