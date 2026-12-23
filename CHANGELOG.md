@@ -74,6 +74,9 @@ Other results:
 
 ### Performance
 
+- Douglas-Peucker, Chan-Chin and Imai-Iri use several threads within one long trajectory: the
+  two sides of a split and the two walks run side by side, and the paths of the corridor methods
+  are followed from several starts at once. The kept points are the same.
 - Interpolation counts the added points first and writes straight into the output columns, long
   users in pieces on several threads (a random walk takes each user whole). The points are the
   same.

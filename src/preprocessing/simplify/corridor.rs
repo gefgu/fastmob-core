@@ -16,6 +16,10 @@
 //! - tests only the ends the caller could choose, and in a test looks only into the blocks that
 //!   are not wholly within the tolerance of the segment.
 
+use std::sync::Arc;
+
+use rayon::prelude::*;
+
 use crate::utils::haversine::point_to_segment_distance_km;
 
 /// The smallest [`slack`].
@@ -134,14 +138,65 @@ struct Run {
     sure_radius: f64,
 }
 
+/// Anchors of a path that one thread follows ahead of the others.
+const PIECE_LEN: usize = 1 << 14;
+
+/// The path `0, next(0), next(next(0)), ...` up to `n - 1`. `next(i)` must lie after `i`, at
+/// most at `n - 1`, and depend on `i` only; `state` is its scratch space.
+///
+/// Paths are followed from evenly spaced starts side by side. The true path is then followed
+/// until it lands on one of them, which it continues as, as paths through the same point do.
+/// Paths that never meet only cost time.
+pub(crate) fn follow_path<S>(
+    n: usize,
+    state: impl Fn() -> S + Sync,
+    next: impl Fn(&mut S, usize) -> usize + Sync,
+) -> Vec<usize> {
+    let last = n.saturating_sub(1);
+    // Each piece: the anchors from its start to its end, and the first anchor past it.
+    let pieces: Vec<(Vec<usize>, usize)> = (0..last.div_ceil(PIECE_LEN))
+        .into_par_iter()
+        .map(|piece| {
+            let mut scratch = state();
+            let end = last.min((piece + 1) * PIECE_LEN);
+            let mut anchors = Vec::new();
+            let mut at = piece * PIECE_LEN;
+            while at < end {
+                anchors.push(at);
+                at = next(&mut scratch, at);
+            }
+            (anchors, at)
+        })
+        .collect();
+
+    let mut scratch = state();
+    let mut path = Vec::new();
+    let mut at = 0;
+    while at < last {
+        let (anchors, past) = &pieces[at / PIECE_LEN];
+        match anchors.binary_search(&at) {
+            Ok(position) => {
+                path.extend_from_slice(&anchors[position..]);
+                at = *past;
+            }
+            Err(_) => {
+                path.push(at);
+                at = next(&mut scratch, at);
+            }
+        }
+    }
+    path.push(last);
+    path
+}
+
 /// The points of one trajectory and a tolerance, indexed to find feasible segments.
 pub(crate) struct Corridor<'a> {
     coords: &'a [(f64, f64)],
     tolerance: f64,
     /// `levels[l][i]` bounds the `i`th block of `LEAF * FAN^l` points.
-    levels: Vec<Vec<Bounds>>,
+    levels: Arc<Vec<Vec<Bounds>>>,
     /// `rest[i]` bounds every point from the `i`th smallest block on.
-    rest: Vec<Bounds>,
+    rest: Arc<Vec<Bounds>>,
     /// The ends found by the last walk, kept to reuse the allocation.
     runs: Vec<Run>,
     /// The point that last ruled a segment out; it often rules out the next one too.
@@ -183,8 +238,20 @@ impl<'a> Corridor<'a> {
         Self {
             coords,
             tolerance,
-            levels,
-            rest,
+            levels: Arc::new(levels),
+            rest: Arc::new(rest),
+            runs: Vec::new(),
+            witness: 0,
+        }
+    }
+
+    /// A corridor over the same index for another thread.
+    pub(crate) fn another(&self) -> Self {
+        Self {
+            coords: self.coords,
+            tolerance: self.tolerance,
+            levels: Arc::clone(&self.levels),
+            rest: Arc::clone(&self.rest),
             runs: Vec::new(),
             witness: 0,
         }
@@ -639,6 +706,23 @@ mod tests {
         coords[100] = (500.0, f64::NAN);
         assert_eq!(farthest_feasible_index(&coords, 0, 0.5), 199);
         assert_eq!(Corridor::new(&coords, 0.5).farthest(0), 199);
+    }
+
+    #[test]
+    fn a_path_followed_in_pieces_is_the_path_followed_alone() {
+        let n = 3 * PIECE_LEN + 123;
+        // Steps that depend on the point: paths from different starts meet, or never do.
+        let meeting = |i: usize| (i + 1 + (i * 7 + 3) % 11).min(n - 1);
+        let apart = |i: usize| (i + 5).min(n - 1);
+        let nexts: [&(dyn Fn(usize) -> usize + Sync); 2] = [&meeting, &apart];
+        for next in nexts {
+            let mut alone = vec![0];
+            while *alone.last().unwrap() < n - 1 {
+                alone.push(next(*alone.last().unwrap()));
+            }
+            assert_eq!(follow_path(n, || (), |(), i| next(i)), alone);
+        }
+        assert_eq!(follow_path(1, || (), |(), i| i + 1), [0]);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 
 use crate::utils::haversine::project_local_planar_km;
 
-use super::corridor::Corridor;
+use super::corridor::{Corridor, follow_path};
 
 /// The greedy walk from the first to the last index.
 fn forward_wedge_path(coords: &[(f64, f64)], tolerance: f64) -> Vec<usize> {
@@ -23,15 +23,12 @@ fn forward_wedge_path(coords: &[(f64, f64)], tolerance: f64) -> Vec<usize> {
         return vec![0];
     }
 
-    let mut corridor = Corridor::new(coords, tolerance);
-    let mut path = vec![0usize];
-    let mut anchor = 0usize;
-    while anchor < n - 1 {
-        let next = corridor.farthest(anchor);
-        path.push(next);
-        anchor = next;
-    }
-    path
+    let corridor = Corridor::new(coords, tolerance);
+    follow_path(
+        n,
+        || corridor.another(),
+        |corridor, anchor| corridor.farthest(anchor),
+    )
 }
 
 /// [`forward_wedge_path`] run from the end, returned in ascending order.
@@ -53,14 +50,19 @@ pub fn chan_chin_indices(lats: &[f64], lngs: &[f64], epsilon_km: f64) -> Vec<usi
     }
 
     let coords = project_local_planar_km(lats, lngs);
-    let forward = forward_wedge_path(&coords, epsilon_km);
-    let backward = backward_wedge_path(&coords, epsilon_km);
+    let (forward, backward) = rayon::join(
+        || forward_wedge_path(&coords, epsilon_km),
+        || backward_wedge_path(&coords, epsilon_km),
+    );
 
     // Edges only lead onwards: the output joins the kept points in order, so every segment of it
     // has to be one of these feasible edges.
-    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for window in forward.windows(2).chain(backward.windows(2)) {
-        adjacency[window[0]].push(window[1]);
+    // A point has at most one edge from each walk: the forward one first. `n` marks none.
+    let mut adjacency = vec![[n; 2]; n];
+    for (walk, path) in [forward, backward].iter().enumerate() {
+        for window in path.windows(2) {
+            adjacency[window[0]][walk] = window[1];
+        }
     }
 
     // Breadth-first search for the fewest segments.
@@ -75,7 +77,7 @@ pub fn chan_chin_indices(lats: &[f64], lngs: &[f64], epsilon_km: f64) -> Vec<usi
             break;
         }
         for &v in &adjacency[u] {
-            if !visited[v] {
+            if v < n && !visited[v] {
                 visited[v] = true;
                 previous[v] = Some(u);
                 queue.push_back(v);

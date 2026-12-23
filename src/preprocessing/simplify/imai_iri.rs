@@ -8,9 +8,11 @@
 //! Every dropped point is within the tolerance of the segment that replaces it, in the local
 //! planar projection.
 
+use rayon::prelude::*;
+
 use crate::utils::haversine::project_local_planar_km;
 
-use super::corridor::Corridor;
+use super::corridor::{Corridor, follow_path};
 
 /// Indices kept, with `epsilon_km` as the tolerance.
 pub fn imai_iri_indices(lats: &[f64], lngs: &[f64], epsilon_km: f64) -> Vec<usize> {
@@ -20,25 +22,24 @@ pub fn imai_iri_indices(lats: &[f64], lngs: &[f64], epsilon_km: f64) -> Vec<usiz
     }
 
     let coords = project_local_planar_km(lats, lngs);
-    let mut corridor = Corridor::new(&coords, epsilon_km);
-    let farthest_reach: Vec<usize> = (0..n - 1).map(|i| corridor.farthest(i)).collect();
+    let corridor = Corridor::new(&coords, epsilon_km);
+    let farthest_reach: Vec<usize> = (0..n - 1)
+        .into_par_iter()
+        .map_init(|| corridor.another(), |corridor, i| corridor.farthest(i))
+        .collect();
 
-    let mut path = vec![0usize];
-    let mut anchor = 0usize;
-
-    while anchor < n - 1 {
-        let limit = farthest_reach[anchor];
-        // Nothing reaches past the last point, which therefore wins outright. `anchor + 1` is
-        // always feasible, so every jump moves on.
-        let best = if limit == n - 1 {
-            limit
-        } else {
-            corridor.best_end(anchor, limit, |end| farthest_reach[end])
-        };
-
-        path.push(best);
-        anchor = best;
-    }
-
-    path
+    follow_path(
+        n,
+        || corridor.another(),
+        |corridor, anchor| {
+            let limit = farthest_reach[anchor];
+            // Nothing reaches past the last point, which therefore wins outright. `anchor + 1`
+            // is always feasible, so every jump moves on.
+            if limit == n - 1 {
+                limit
+            } else {
+                corridor.best_end(anchor, limit, |end| farthest_reach[end])
+            }
+        },
+    )
 }
