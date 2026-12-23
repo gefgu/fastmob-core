@@ -5,8 +5,8 @@ use std::cmp::Reverse;
 
 use geo::{Distance, Haversine, Point};
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 
+use crate::utils::grouping;
 use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
 use crate::utils::{validate_coord_ends, validate_coord_ranges, validate_indexed_coord_ends};
 
@@ -56,46 +56,49 @@ fn k_radius_of_rows(
     rows: impl Iterator<Item = usize>,
     k: usize,
 ) -> f64 {
-    let mut stats: FxHashMap<(u64, u64), Location> = FxHashMap::default();
-    for idx in rows {
-        let (lat, lng, time) = (latitudes[idx], longitudes[idx], timestamps[idx]);
-        let location = stats
-            .entry((lat.to_bits(), lng.to_bits()))
-            .or_insert(Location {
-                lat,
-                lng,
-                visits: 0,
-                first_time: time,
-                first_row: idx,
-            });
-        location.visits += 1;
-        if time
-            .total_cmp(&location.first_time)
-            .then(idx.cmp(&location.first_row))
-            .is_lt()
-        {
-            location.first_time = time;
-            location.first_row = idx;
-        }
-    }
+    // A visit's location, then its time and row: sorting puts each location's first visit first.
+    let mut visits = Vec::with_capacity(rows.size_hint().1.unwrap_or(0));
+    visits.extend(rows.map(|idx| {
+        let key = grouping::coordinate_key(latitudes[idx], longitudes[idx]);
+        let time = grouping::total_order_bits(timestamps[idx].to_bits() as i64);
+        (key, time, idx)
+    }));
+    grouping::sort(&mut visits);
 
-    let mut ranked: Vec<Location> = stats.into_values().collect();
-    ranked.sort_by(|left, right| {
+    let mut ranked: Vec<Location> = visits
+        .chunk_by(|a, b| a.0 == b.0)
+        .map(|run| {
+            let (_, _, first_row) = run[0];
+            Location {
+                lat: latitudes[first_row],
+                lng: longitudes[first_row],
+                visits: run.len() as u64,
+                first_time: timestamps[first_row],
+                first_row,
+            }
+        })
+        .collect();
+
+    // Most visited first, then first visited. Only the top `k` need their order.
+    let by_rank = |left: &Location, right: &Location| {
         right
             .visits
             .cmp(&left.visits)
             .then(left.first_time.total_cmp(&right.first_time))
             .then(left.first_row.cmp(&right.first_row))
-    });
+    };
+    if k < ranked.len() {
+        ranked.select_nth_unstable_by(k - 1, by_rank);
+        ranked.truncate(k);
+    }
+    ranked.sort_unstable_by(by_rank);
     let top: Vec<_> = ranked
         .iter()
-        .take(k)
         .map(|location| ((location.lat, location.lng), location.visits))
         .collect();
     weighted_radius_km(&top)
 }
 
-/// A radius over no location would be a meaningless 0.
 fn validate_k(k: usize) -> Result<(), String> {
     if k == 0 {
         return Err("k must be at least 1".to_string());

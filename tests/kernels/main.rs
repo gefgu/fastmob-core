@@ -8,6 +8,7 @@ mod collective;
 mod common;
 mod entropy;
 mod flows;
+mod grouping;
 mod helpers;
 mod hierarchy;
 mod individual;

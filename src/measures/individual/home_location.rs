@@ -2,8 +2,8 @@
 //! with no night visit (as in scikit-mobility).
 
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 
+use crate::utils::grouping;
 use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
 use crate::utils::{validate_coord_ends, validate_coord_ranges, validate_indexed_coord_ends};
 
@@ -50,35 +50,24 @@ fn best_location(
     night: &NightWindow,
 ) -> (f64, f64) {
     let has_night = rows.clone().any(|idx| night.contains(inputs.hours[idx]));
-    let mut counts: FxHashMap<(u64, u64), (f64, f64, u64)> = FxHashMap::default();
+    let mut keys = Vec::with_capacity(rows.size_hint().1.unwrap_or(0));
+    keys.extend(
+        rows.filter(|&idx| !has_night || night.contains(inputs.hours[idx]))
+            .map(|idx| grouping::coordinate_key(inputs.latitudes[idx], inputs.longitudes[idx])),
+    );
+    grouping::sort(&mut keys);
 
-    for idx in rows {
-        if has_night && !night.contains(inputs.hours[idx]) {
-            continue;
-        }
-        let (lat, lng) = (inputs.latitudes[idx], inputs.longitudes[idx]);
-        let entry = counts
-            .entry((lat.to_bits(), lng.to_bits()))
-            .or_insert((lat, lng, 0));
-        entry.2 += 1;
-    }
-
-    counts
-        .into_values()
-        .max_by(|left, right| {
-            left.2
-                .cmp(&right.2)
-                .then_with(|| right.0.total_cmp(&left.0))
-                .then_with(|| right.1.total_cmp(&left.1))
+    // The most visited location; among equals the lowest latitude, then longitude, which is the
+    // first of them here.
+    keys.chunk_by(|a, b| a == b)
+        .fold(None, |best: Option<&[(i64, i64)]>, run| match best {
+            Some(best) if best.len() >= run.len() => Some(best),
+            _ => Some(run),
         })
-        .map(|(lat, lng, _)| (lat, lng))
+        .map(|run| grouping::key_coordinates(run[0]))
         .unwrap_or((f64::NAN, f64::NAN))
 }
 
-/// Home of each `(start, end)` range. Coordinates must be finite.
-///
-/// Night is the hours from `start_night` up to, not including, `end_night`, running through
-/// midnight if `start_night > end_night`. Equal values are an error.
 pub fn home_location_impl(
     latitudes: &[f64],
     longitudes: &[f64],

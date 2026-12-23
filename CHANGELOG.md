@@ -74,6 +74,10 @@ Other results:
 
 ### Performance
 
+- Location frequency, frequency and recency rank, number of locations, home location, k-radius of
+  gyration and the individual mobility network group each user's rows by sorting them instead of
+  hashing into a table sized for every row, sort one long user on several threads, and build their
+  output columns in parallel. The results are the same.
 - Douglas-Peucker, Chan-Chin and Imai-Iri use several threads within one long trajectory: the
   two sides of a split and the two walks run side by side, and the paths of the corridor methods
   are followed from several starts at once. The kept points are the same.

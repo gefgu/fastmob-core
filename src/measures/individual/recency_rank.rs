@@ -4,8 +4,8 @@
 //! non-finite rows are skipped.
 
 use rayon::prelude::*;
-use rustc_hash::FxHashSet;
 
+use crate::utils::grouping;
 use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
 use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 
@@ -21,28 +21,17 @@ pub fn recency_rank_indexed_impl(
     valid_rows: Option<&[bool]>,
 ) -> Result<RecencyRankData, String> {
     let per_user = recency_rank_locs_for_indexed(latitudes, longitudes, indices, ends, valid_rows)?;
+    let (starts, ends) = grouping::column_bounds(&per_user);
 
-    let total_locs: usize = per_user.iter().map(|v| v.len()).sum();
-    let mut out_lats = Vec::with_capacity(total_locs);
-    let mut out_lngs = Vec::with_capacity(total_locs);
-    let mut out_user_starts = Vec::with_capacity(ends.len());
-    let mut out_user_ends = Vec::with_capacity(ends.len());
-
-    let mut offset = 0usize;
-    for locs in per_user {
-        out_user_starts.push(offset);
-        for (lat, lng) in locs {
-            out_lats.push(lat);
-            out_lngs.push(lng);
-        }
-        offset = out_lats.len();
-        out_user_ends.push(offset);
-    }
-
-    Ok((out_lats, out_lngs, out_user_starts, out_user_ends))
+    Ok((
+        grouping::column(&per_user, |_, _, loc| loc.0),
+        grouping::column(&per_user, |_, _, loc| loc.1),
+        starts,
+        ends,
+    ))
 }
 
-/// The distinct locations among one user's rows, scanning `rows` from the latest.
+/// Each distinct location once, in the order it first comes up in `rows_latest_first`.
 fn distinct_locations(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -50,22 +39,26 @@ fn distinct_locations(
     row_count: usize,
     rows_latest_first: impl Iterator<Item = usize>,
 ) -> Vec<(f64, f64)> {
-    let mut seen: FxHashSet<(u64, u64)> =
-        FxHashSet::with_capacity_and_hasher(row_count, Default::default());
-    let mut locs = Vec::new();
-    for idx in rows_latest_first {
-        if !is_valid_point(latitudes, longitudes, valid_rows, idx) {
-            continue;
-        }
-        let (lat, lng) = (latitudes[idx], longitudes[idx]);
-        if seen.insert((lat.to_bits(), lng.to_bits())) {
-            locs.push((lat, lng));
-        }
-    }
-    locs
+    // A location's key, then when it came up: sorting puts its latest visit first.
+    let mut visits = Vec::with_capacity(row_count);
+    visits.extend(
+        rows_latest_first
+            .filter(|&idx| is_valid_point(latitudes, longitudes, valid_rows, idx))
+            .enumerate()
+            .map(|(order, idx)| {
+                let key = grouping::coordinate_key(latitudes[idx], longitudes[idx]);
+                (key, order)
+            }),
+    );
+    grouping::sort(&mut visits);
+    visits.dedup_by_key(|visit| visit.0);
+    grouping::sort_by(&mut visits, |a, b| a.1.cmp(&b.1));
+    visits
+        .into_iter()
+        .map(|(key, _)| grouping::key_coordinates(key))
+        .collect()
 }
 
-/// [`distinct_locations`] of every user of indexed input.
 fn recency_rank_locs_for_indexed(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -107,25 +100,14 @@ fn recency_rank_locs_for_presorted(
 
 /// Flattens to `(lats, lngs, ranks, user_indices)`, ranks starting at 1.
 fn recency_rank_from_locs(per_user: Vec<Vec<(f64, f64)>>) -> RecencyRankValuesData {
-    let total_locs: usize = per_user.iter().map(|v| v.len()).sum();
-    let mut out_lats = Vec::with_capacity(total_locs);
-    let mut out_lngs = Vec::with_capacity(total_locs);
-    let mut out_ranks = Vec::with_capacity(total_locs);
-    let mut out_user_indices = Vec::with_capacity(total_locs);
-
-    for (user_idx, locs) in per_user.into_iter().enumerate() {
-        for (rank_idx, (lat, lng)) in locs.into_iter().enumerate() {
-            out_lats.push(lat);
-            out_lngs.push(lng);
-            out_ranks.push((rank_idx + 1) as u64);
-            out_user_indices.push(user_idx);
-        }
-    }
-
-    (out_lats, out_lngs, out_ranks, out_user_indices)
+    (
+        grouping::column(&per_user, |_, _, loc| loc.0),
+        grouping::column(&per_user, |_, _, loc| loc.1),
+        grouping::column(&per_user, |_, rank, _| (rank + 1) as u64),
+        grouping::column(&per_user, |user, _, _| user),
+    )
 }
 
-/// Recency rank of each location for indexed input, as `(lats, lngs, ranks, user_indices)`.
 pub fn recency_rank_indexed_values_impl(
     latitudes: &[f64],
     longitudes: &[f64],

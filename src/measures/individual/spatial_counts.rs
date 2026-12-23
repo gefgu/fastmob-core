@@ -1,8 +1,8 @@
 //! Number of visits (rows) and of distinct locations (exact coordinate pairs) per user.
 
 use rayon::prelude::*;
-use rustc_hash::FxHashSet;
 
+use crate::utils::grouping;
 use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
 use crate::utils::{
     validate_coord_ends, validate_coord_ranges, validate_ends, validate_indexed_coord_ends,
@@ -16,14 +16,12 @@ fn count_distinct(
     row_count: usize,
     rows: impl Iterator<Item = usize>,
 ) -> u64 {
-    let mut seen = FxHashSet::with_capacity_and_hasher(row_count, Default::default());
-    for idx in rows {
-        seen.insert((latitudes[idx].to_bits(), longitudes[idx].to_bits()));
-    }
-    seen.len() as u64
+    let mut keys = Vec::with_capacity(row_count);
+    keys.extend(rows.map(|idx| grouping::coordinate_key(latitudes[idx], longitudes[idx])));
+    grouping::sort(&mut keys);
+    keys.chunk_by(|a, b| a == b).count() as u64
 }
 
-/// Rows in each `(start, end)` range of a table of `n_values` rows.
 pub fn number_of_visits_impl(
     n_values: usize,
     ranges: &[(usize, usize)],

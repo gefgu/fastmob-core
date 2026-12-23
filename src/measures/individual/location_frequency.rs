@@ -9,9 +9,11 @@
 //!   `rank_means[r]` averages the `r`-th value over the users that have one;
 //! - rank: `(lats, lngs, ranks, user_indices)`, ranks starting at 1.
 
-use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use std::cmp::Reverse;
 
+use rayon::prelude::*;
+
+use crate::utils::grouping;
 use crate::utils::helpers::{user_range, validate_mask};
 use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 
@@ -31,63 +33,43 @@ type LocFreqValuesData = (
 
 /// Builds the "data" shape.
 fn location_frequency_data_from_locs(per_user: Vec<UserLocations>) -> LocFreqData {
-    let total_locs: usize = per_user.iter().map(|v| v.len()).sum();
-    let mut out_lats = Vec::with_capacity(total_locs);
-    let mut out_lngs = Vec::with_capacity(total_locs);
-    let mut out_counts = Vec::with_capacity(total_locs);
-    let mut out_user_starts = Vec::with_capacity(per_user.len());
-    let mut out_user_ends = Vec::with_capacity(per_user.len());
-
-    let mut offset = 0usize;
-    for locs in per_user {
-        out_user_starts.push(offset);
-        for (lat, lng, count) in locs {
-            out_lats.push(lat);
-            out_lngs.push(lng);
-            out_counts.push(count);
-        }
-        offset = out_lats.len();
-        out_user_ends.push(offset);
-    }
-
+    let (starts, ends) = grouping::column_bounds(&per_user);
     (
-        out_lats,
-        out_lngs,
-        out_counts,
-        out_user_starts,
-        out_user_ends,
+        grouping::column(&per_user, |_, _, loc| loc.0),
+        grouping::column(&per_user, |_, _, loc| loc.1),
+        grouping::column(&per_user, |_, _, loc| loc.2),
+        starts,
+        ends,
     )
 }
 
-/// Counts the visits to each location among one user's rows.
+/// Each distinct location with its number of rows, most visited first, then by coordinates.
 fn count_locations(
     latitudes: &[f64],
     longitudes: &[f64],
     row_count: usize,
     rows: impl Iterator<Item = usize>,
 ) -> UserLocations {
-    let mut counts: FxHashMap<(u64, u64), (f64, f64, u64)> =
-        FxHashMap::with_capacity_and_hasher(row_count, Default::default());
-    for idx in rows {
+    let mut keys = Vec::with_capacity(row_count);
+    keys.extend(rows.filter_map(|idx| {
         let (lat, lng) = (latitudes[idx], longitudes[idx]);
-        if !lat.is_finite() || !lng.is_finite() {
-            continue;
-        }
-        let entry = counts
-            .entry((lat.to_bits(), lng.to_bits()))
-            .or_insert((lat, lng, 0));
-        entry.2 += 1;
-    }
-    let mut locs: UserLocations = counts.into_values().collect();
-    locs.sort_unstable_by(|a, b| {
-        b.2.cmp(&a.2)
-            .then(a.0.total_cmp(&b.0))
-            .then(a.1.total_cmp(&b.1))
-    });
-    locs
+        (lat.is_finite() && lng.is_finite()).then(|| grouping::coordinate_key(lat, lng))
+    }));
+    grouping::sort(&mut keys);
+    let mut counts: Vec<(Reverse<u64>, (i64, i64))> = keys
+        .chunk_by(|a, b| a == b)
+        .map(|run| (Reverse(run.len() as u64), run[0]))
+        .collect();
+    grouping::sort(&mut counts);
+    counts
+        .into_iter()
+        .map(|(Reverse(count), key)| {
+            let (lat, lng) = grouping::key_coordinates(key);
+            (lat, lng, count)
+        })
+        .collect()
 }
 
-/// [`count_locations`] of every user of indexed input, without validating it.
 fn collect_indexed(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -163,42 +145,32 @@ fn location_frequency_from_locs(
     per_user: Vec<UserLocations>,
     normalize: bool,
 ) -> LocFreqValuesData {
-    let total_locs: usize = per_user.iter().map(|v| v.len()).sum();
+    let totals: Vec<u64> = per_user
+        .par_iter()
+        .map(|locs| locs.iter().map(|loc| loc.2).sum())
+        .collect();
+    let value = |user: usize, count: u64| {
+        if !normalize {
+            count as f64
+        } else if totals[user] == 0 {
+            0.0
+        } else {
+            count as f64 / totals[user] as f64
+        }
+    };
+    let values = grouping::column(&per_user, |user, _, loc| value(user, loc.2));
+    let (starts, ends) = grouping::column_bounds(&per_user);
+
+    // Added user by user: the mean of a rank does not depend on the number of threads.
     let max_locs: usize = per_user.iter().map(|v| v.len()).max().unwrap_or(0);
-    let mut out_lats = Vec::with_capacity(total_locs);
-    let mut out_lngs = Vec::with_capacity(total_locs);
-    let mut out_values = Vec::with_capacity(total_locs);
-    let mut out_user_indices = Vec::with_capacity(total_locs);
-    let mut out_user_starts = Vec::with_capacity(per_user.len());
-    let mut out_user_ends = Vec::with_capacity(per_user.len());
     let mut rank_sums = vec![0.0f64; max_locs];
     let mut rank_counts = vec![0usize; max_locs];
-
-    let mut offset = 0usize;
-    for (user_idx, locs) in per_user.into_iter().enumerate() {
-        out_user_starts.push(offset);
-        let total: u64 = locs.iter().map(|loc| loc.2).sum();
-        for (rank_idx, (lat, lng, count)) in locs.into_iter().enumerate() {
-            let value = if normalize {
-                if total == 0 {
-                    0.0
-                } else {
-                    count as f64 / total as f64
-                }
-            } else {
-                count as f64
-            };
-            out_lats.push(lat);
-            out_lngs.push(lng);
-            out_values.push(value);
-            out_user_indices.push(user_idx);
-            rank_sums[rank_idx] += value;
-            rank_counts[rank_idx] += 1;
+    for (&start, &end) in starts.iter().zip(&ends) {
+        for (rank, &value) in values[start..end].iter().enumerate() {
+            rank_sums[rank] += value;
+            rank_counts[rank] += 1;
         }
-        offset = out_lats.len();
-        out_user_ends.push(offset);
     }
-
     let rank_means = rank_sums
         .into_iter()
         .zip(rank_counts)
@@ -206,12 +178,12 @@ fn location_frequency_from_locs(
         .collect();
 
     (
-        out_lats,
-        out_lngs,
-        out_values,
-        out_user_indices,
-        out_user_starts,
-        out_user_ends,
+        grouping::column(&per_user, |_, _, loc| loc.0),
+        grouping::column(&per_user, |_, _, loc| loc.1),
+        values,
+        grouping::column(&per_user, |user, _, _| user),
+        starts,
+        ends,
         rank_means,
     )
 }
@@ -361,25 +333,14 @@ type FrequencyRankData = (Vec<f64>, Vec<f64>, Vec<u64>, Vec<usize>);
 
 /// Builds the "rank" shape.
 fn frequency_rank_from_locs(per_user: Vec<UserLocations>) -> FrequencyRankData {
-    let total_locs: usize = per_user.iter().map(|v| v.len()).sum();
-    let mut out_lats = Vec::with_capacity(total_locs);
-    let mut out_lngs = Vec::with_capacity(total_locs);
-    let mut out_ranks = Vec::with_capacity(total_locs);
-    let mut out_user_indices = Vec::with_capacity(total_locs);
-
-    for (user_idx, locs) in per_user.into_iter().enumerate() {
-        for (rank_idx, (lat, lng, _count)) in locs.into_iter().enumerate() {
-            out_lats.push(lat);
-            out_lngs.push(lng);
-            out_ranks.push((rank_idx + 1) as u64);
-            out_user_indices.push(user_idx);
-        }
-    }
-
-    (out_lats, out_lngs, out_ranks, out_user_indices)
+    (
+        grouping::column(&per_user, |_, _, loc| loc.0),
+        grouping::column(&per_user, |_, _, loc| loc.1),
+        grouping::column(&per_user, |_, rank, _| (rank + 1) as u64),
+        grouping::column(&per_user, |user, _, _| user),
+    )
 }
 
-/// Frequency rank of each location for indexed input ("rank" shape).
 pub fn frequency_rank_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],
