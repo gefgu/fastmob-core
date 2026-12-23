@@ -110,3 +110,15 @@ fn single_points_are_unchanged_and_names_are_checked() {
     assert!("kalman".parse::<SmoothMethod>().is_err());
     assert!(smooth_trajectory_presorted_impl(&[1.0], &[2.0], &[], &[1], &config()).is_err());
 }
+
+#[test]
+fn each_user_is_smoothed_on_their_own() {
+    let lats = [LATS, LATS].concat();
+    let lngs = [LNGS, LNGS].concat();
+    let times = [TIMES, TIMES].concat();
+    let both =
+        smooth_trajectory_presorted_impl(&lats, &lngs, &times, &[7, 7, 14], &config()).unwrap();
+    let alone = smooth_trajectory_presorted_impl(&LATS, &LNGS, &TIMES, &[7], &config()).unwrap();
+    assert_eq!(both.0, [alone.0.clone(), alone.0].concat());
+    assert_eq!(both.1, [alone.1.clone(), alone.1].concat());
+}

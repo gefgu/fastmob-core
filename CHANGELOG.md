@@ -74,6 +74,9 @@ Other results:
 
 ### Performance
 
+- The Kalman smoother runs one covariance recursion for both axes and writes its result straight
+  into the output columns. Long trajectories smooth about four times faster; the values are the
+  same.
 - Real entropy and predictability read each sequence once into a suffix automaton instead of
   comparing every pair of positions, so they take linear instead of quadratic time. The values are
   the same.

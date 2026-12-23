@@ -12,9 +12,7 @@ use std::str::FromStr;
 use rayon::prelude::*;
 
 use super::{gather_valid_points, validate_times_len};
-use crate::utils::haversine::{
-    local_planar_km_params, project_local_planar_km_with_params, unproject_local_planar_km,
-};
+use crate::utils::haversine::{EARTH_RADIUS_KM, local_planar_km_params};
 use crate::utils::helpers::{user_range, validate_mask};
 use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 
@@ -74,15 +72,6 @@ struct Mat2 {
 }
 
 impl Mat2 {
-    fn identity() -> Self {
-        Mat2 {
-            a: 1.0,
-            b: 0.0,
-            c: 0.0,
-            d: 1.0,
-        }
-    }
-
     fn transpose(self) -> Self {
         Mat2 {
             a: self.a,
@@ -98,15 +87,6 @@ impl Mat2 {
             b: self.b + o.b,
             c: self.c + o.c,
             d: self.d + o.d,
-        }
-    }
-
-    fn sub(self, o: Mat2) -> Mat2 {
-        Mat2 {
-            a: self.a - o.a,
-            b: self.b - o.b,
-            c: self.c - o.c,
-            d: self.d - o.d,
         }
     }
 
@@ -158,144 +138,161 @@ fn process_noise(dt: f64, q: f64) -> Mat2 {
     }
 }
 
-/// What the backward pass needs from one forward step.
+/// What the backward pass needs about one sample: the filtered `[position, velocity]` of both
+/// axes and the gain that carries the next sample's correction back to it.
 struct FilterStep {
-    x_pred: Vec2,
-    p_pred: Mat2,
-    x_filt: Vec2,
-    p_filt: Mat2,
-    f: Mat2,
+    x: Vec2,
+    y: Vec2,
+    gain: Mat2,
 }
 
-/// Smooths one axis' positions (km) sampled at `times_s`. Needs at least 2 samples.
+/// The state after `state` moved by `f` and then saw the position `observed`, with Kalman gain
+/// `k` (H = [1, 0], so the observation is the position component only).
+fn update(f: Mat2, state: Vec2, observed: f64, k: Vec2) -> Vec2 {
+    let predicted = f.mul_vec(state);
+    let innovation = observed - predicted.0;
+    Vec2(
+        predicted.0 + k.0 * innovation,
+        predicted.1 + k.1 * innovation,
+    )
+}
+
+/// The smoothed state of a sample, from its filtered state and the next sample's smoothed one.
+fn correct(f: Mat2, filtered: Vec2, gain: Mat2, next: Vec2) -> Vec2 {
+    let predicted = f.mul_vec(filtered);
+    let correction = gain.mul_vec(Vec2(next.0 - predicted.0, next.1 - predicted.1));
+    Vec2(filtered.0 + correction.0, filtered.1 + correction.1)
+}
+
+/// Seconds from sample `i - 1` to sample `i`, never zero or negative.
+fn step_seconds(times_s: &[f64], i: usize) -> f64 {
+    (times_s[i] - times_s[i - 1]).max(1e-6)
+}
+
+/// Smooths both axes' positions (km) sampled at `times_s`, in place. Needs at least 2 samples.
 ///
 /// 1. Forward Kalman filter, starting at the first position with zero velocity and a very
 ///    uncertain velocity.
 /// 2. Backward Rauch-Tung-Striebel pass, so each estimate also uses later samples.
-fn kalman_smooth_1d(positions: &[f64], times_s: &[f64], q: f64, r: f64) -> Vec<f64> {
-    let n = positions.len();
-    debug_assert_eq!(n, times_s.len());
+///
+/// The covariances depend on the times and the noise only, not on the positions, so both axes
+/// share them.
+fn kalman_smooth_2d(xs: &mut [f64], ys: &mut [f64], times_s: &[f64], q: f64, r: f64) {
+    let n = xs.len();
+    debug_assert!(n == ys.len() && n == times_s.len());
 
-    let mut steps: Vec<FilterStep> = Vec::with_capacity(n);
+    let mut steps: Vec<FilterStep> = Vec::with_capacity(n - 1);
 
     // 1. Forward filter. The initial speed is unknown, hence the wide velocity prior.
-    let x0 = Vec2(positions[0], 0.0);
-    let p0 = Mat2 {
+    let mut x = Vec2(xs[0], 0.0);
+    let mut y = Vec2(ys[0], 0.0);
+    let mut p = Mat2 {
         a: r,
         b: 0.0,
         c: 0.0,
         d: 1.0e6,
     };
-    steps.push(FilterStep {
-        x_pred: x0,
-        p_pred: p0,
-        x_filt: x0,
-        p_filt: p0,
-        f: Mat2::identity(),
-    });
-
-    let mut x = x0;
-    let mut p = p0;
 
     for i in 1..n {
-        let dt = (times_s[i] - times_s[i - 1]).max(1e-6);
+        let dt = step_seconds(times_s, i);
         let f = transition(dt);
-        let qmat = process_noise(dt, q);
+        let p_pred = f.mul(p).mul(f.transpose()).add(process_noise(dt, q));
+        let gain = p.mul(f.transpose()).mul(p_pred.inverse());
+        steps.push(FilterStep { x, y, gain });
 
-        let x_pred = f.mul_vec(x);
-        let p_pred = f.mul(p).mul(f.transpose()).add(qmat);
-
-        // Update step (H = [1, 0], so the observation is the position
-        // component only; innovation/covariance stay scalars).
-        let innovation = positions[i] - x_pred.0;
+        // The innovation covariance is a scalar, as only the position is observed.
         let s = p_pred.a + r;
         let k = Vec2(p_pred.a / s, p_pred.c / s);
-        let x_filt = Vec2(x_pred.0 + k.0 * innovation, x_pred.1 + k.1 * innovation);
+        x = update(f, x, xs[i], k);
+        y = update(f, y, ys[i], k);
         // P_filt = (I - K H) P_pred, with K H = [[k.0, 0], [k.1, 0]].
-        let p_filt = Mat2 {
+        p = Mat2 {
             a: (1.0 - k.0) * p_pred.a,
             b: (1.0 - k.0) * p_pred.b,
             c: p_pred.c - k.1 * p_pred.a,
             d: p_pred.d - k.1 * p_pred.b,
         };
-
-        steps.push(FilterStep {
-            x_pred,
-            p_pred,
-            x_filt,
-            p_filt,
-            f,
-        });
-        x = x_filt;
-        p = p_filt;
     }
 
     // 2. Backward smoothing pass.
-    let mut smoothed_x = vec![Vec2(0.0, 0.0); n];
-    let mut smoothed_p = vec![steps[n - 1].p_filt; n];
-    smoothed_x[n - 1] = steps[n - 1].x_filt;
-
-    for i in (0..n - 1).rev() {
-        let next = &steps[i + 1];
-        let gain = steps[i]
-            .p_filt
-            .mul(next.f.transpose())
-            .mul(next.p_pred.inverse());
-        let x_diff = Vec2(
-            smoothed_x[i + 1].0 - next.x_pred.0,
-            smoothed_x[i + 1].1 - next.x_pred.1,
-        );
-        smoothed_x[i] = Vec2(
-            steps[i].x_filt.0 + gain.mul_vec(x_diff).0,
-            steps[i].x_filt.1 + gain.mul_vec(x_diff).1,
-        );
-        let p_diff = smoothed_p[i + 1].sub(next.p_pred);
-        smoothed_p[i] = steps[i].p_filt.add(gain.mul(p_diff).mul(gain.transpose()));
+    xs[n - 1] = x.0;
+    ys[n - 1] = y.0;
+    for (i, step) in steps.iter().enumerate().rev() {
+        let f = transition(step_seconds(times_s, i + 1));
+        x = correct(f, step.x, step.gain, x);
+        y = correct(f, step.y, step.gain, y);
+        xs[i] = x.0;
+        ys[i] = y.0;
     }
-
-    smoothed_x.into_iter().map(|v| v.0).collect()
 }
 
-/// Smooths one user's time-ordered points and returns `(lats, lngs)` of the same length:
-/// project to a local plane, smooth x and y separately, project back.
-fn kalman_smooth_user_slice(
+/// Smooths one user's time-ordered points into `out_lats` and `out_lngs`, of the same length:
+/// project to a local plane, smooth it, project back.
+fn kalman_smooth_user_into(
     lats: &[f64],
     lngs: &[f64],
     times_s: &[f64],
     config: &SmoothConfig,
-) -> (Vec<f64>, Vec<f64>) {
-    let n = lats.len();
-    if n < 2 {
-        return (lats.to_vec(), lngs.to_vec());
+    out_lats: &mut [f64],
+    out_lngs: &mut [f64],
+) {
+    if lats.len() < 2 {
+        out_lats.copy_from_slice(lats);
+        out_lngs.copy_from_slice(lngs);
+        return;
     }
 
-    let (mean_lat_rad, cos_mean_lat) = local_planar_km_params(lats);
-    let projected = project_local_planar_km_with_params(lats, lngs, mean_lat_rad, cos_mean_lat);
-    let xs: Vec<f64> = projected.iter().map(|p| p.0).collect();
-    let ys: Vec<f64> = projected.iter().map(|p| p.1).collect();
+    // The projection of `project_local_planar_km`, written straight into the output columns:
+    // northward kilometres in `out_lats`, eastward ones in `out_lngs`.
+    let (_, cos_mean_lat) = local_planar_km_params(lats);
+    for (y, &lat) in out_lats.iter_mut().zip(lats) {
+        *y = EARTH_RADIUS_KM * lat.to_radians();
+    }
+    for (x, &lng) in out_lngs.iter_mut().zip(lngs) {
+        *x = EARTH_RADIUS_KM * lng.to_radians() * cos_mean_lat;
+    }
 
     let q = config.process_noise_std_km * config.process_noise_std_km;
     let r = config.measurement_noise_std_km * config.measurement_noise_std_km;
+    kalman_smooth_2d(out_lngs, out_lats, times_s, q, r);
 
-    let smoothed_x = kalman_smooth_1d(&xs, times_s, q, r);
-    let smoothed_y = kalman_smooth_1d(&ys, times_s, q, r);
-
-    let points: Vec<(f64, f64)> = smoothed_x.into_iter().zip(smoothed_y).collect();
-    unproject_local_planar_km(&points, mean_lat_rad, cos_mean_lat)
+    for y in out_lats {
+        *y = (*y / EARTH_RADIUS_KM).to_degrees();
+    }
+    for x in out_lngs {
+        *x = (*x / (EARTH_RADIUS_KM * cos_mean_lat)).to_degrees();
+    }
 }
 
 type SmoothResult = Result<(Vec<f64>, Vec<f64>), String>;
 
 /// Dispatches to the configured smoothing method.
+fn smooth_slice_into(
+    lats: &[f64],
+    lngs: &[f64],
+    times: &[f64],
+    config: &SmoothConfig,
+    out_lats: &mut [f64],
+    out_lngs: &mut [f64],
+) {
+    match config.method {
+        SmoothMethod::KalmanCv => {
+            kalman_smooth_user_into(lats, lngs, times, config, out_lats, out_lngs)
+        }
+    }
+}
+
+/// [`smooth_slice_into`] with new output columns.
 fn smooth_slice(
     lats: &[f64],
     lngs: &[f64],
     times: &[f64],
     config: &SmoothConfig,
 ) -> (Vec<f64>, Vec<f64>) {
-    match config.method {
-        SmoothMethod::KalmanCv => kalman_smooth_user_slice(lats, lngs, times, config),
-    }
+    let mut out_lats = vec![0.0; lats.len()];
+    let mut out_lngs = vec![0.0; lngs.len()];
+    smooth_slice_into(lats, lngs, times, config, &mut out_lats, &mut out_lngs);
+    (out_lats, out_lngs)
 }
 
 /// Smooths every user's trajectory, reading rows through `sorted_indices` / `ends`.
@@ -355,25 +352,31 @@ pub fn smooth_trajectory_presorted_impl(
     validate_coord_ends(latitudes, longitudes, ends)?;
     validate_times_len(latitudes, timestamps_s)?;
 
-    let per_user: Vec<(Vec<f64>, Vec<f64>)> = (0..ends.len())
+    // One slice of each output column per user, so that users write theirs side by side.
+    let n_out = ends.last().copied().unwrap_or(0);
+    let mut out_lats = vec![0.0; n_out];
+    let mut out_lngs = vec![0.0; n_out];
+    let (mut rest_lats, mut rest_lngs) = (&mut out_lats[..], &mut out_lngs[..]);
+    let mut users = Vec::with_capacity(ends.len());
+    for i in 0..ends.len() {
+        let rows = user_range(ends, i);
+        let (user_lats, next_lats) = rest_lats.split_at_mut(rows.len());
+        let (user_lngs, next_lngs) = rest_lngs.split_at_mut(rows.len());
+        (rest_lats, rest_lngs) = (next_lats, next_lngs);
+        users.push((rows, user_lats, user_lngs));
+    }
+    users
         .into_par_iter()
-        .map(|i| {
-            let rows = user_range(ends, i);
-            smooth_slice(
+        .for_each(|(rows, user_lats, user_lngs)| {
+            smooth_slice_into(
                 &latitudes[rows.clone()],
                 &longitudes[rows.clone()],
                 &timestamps_s[rows],
                 config,
+                user_lats,
+                user_lngs,
             )
-        })
-        .collect();
-
-    let mut out_lats = Vec::with_capacity(latitudes.len());
-    let mut out_lngs = Vec::with_capacity(latitudes.len());
-    for (lats, lngs) in per_user {
-        out_lats.extend(lats);
-        out_lngs.extend(lngs);
-    }
+        });
     Ok((out_lats, out_lngs))
 }
 
@@ -400,8 +403,7 @@ mod tests {
         }
 
         let config = SmoothConfig::new(SmoothMethod::KalmanCv, 0.01, 0.05);
-        let (smoothed_lats, smoothed_lngs) =
-            kalman_smooth_user_slice(&noisy_lats, &true_lngs, &times, &config);
+        let (smoothed_lats, smoothed_lngs) = smooth_slice(&noisy_lats, &true_lngs, &times, &config);
 
         assert_eq!(smoothed_lats.len(), n);
         assert_eq!(smoothed_lngs.len(), n);
@@ -427,11 +429,11 @@ mod tests {
     #[test]
     fn short_slice_is_returned_unchanged() {
         let config = SmoothConfig::new(SmoothMethod::KalmanCv, 0.01, 0.05);
-        let (lats, lngs) = kalman_smooth_user_slice(&[1.0], &[2.0], &[0.0], &config);
+        let (lats, lngs) = smooth_slice(&[1.0], &[2.0], &[0.0], &config);
         assert_eq!(lats, vec![1.0]);
         assert_eq!(lngs, vec![2.0]);
 
-        let (lats, lngs) = kalman_smooth_user_slice(&[], &[], &[], &config);
+        let (lats, lngs) = smooth_slice(&[], &[], &[], &config);
         assert!(lats.is_empty());
         assert!(lngs.is_empty());
     }
