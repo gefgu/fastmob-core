@@ -205,13 +205,14 @@ pub fn bin_visitation_law_impl(
 /// Fits `rho = mu * (rf)^-eta` by least squares in log-log space, optionally only for `rf` in
 /// `[min_rf, max_rf]`.
 ///
-/// Returns `(eta, mu, r2)`, `r2` being measured in log-log space.
+/// Returns `(eta, mu, r2, rf_min, rf_max)`: `r2` is measured in log-log space, and the last two are
+/// the range of the `rf` values that were used.
 pub fn fit_visitation_law_impl(
     rf_values: &[f64],
     rho_values: &[f64],
     min_rf: Option<f64>,
     max_rf: Option<f64>,
-) -> Result<(f64, f64, f64), String> {
+) -> Result<(f64, f64, f64, f64, f64), String> {
     if rf_values.len() != rho_values.len() {
         return Err("rf_values and rho_values must have the same length".to_string());
     }
@@ -269,7 +270,11 @@ pub fn fit_visitation_law_impl(
         1.0 - ss_res / ss_tot
     };
 
-    Ok((-slope, intercept.exp(), r2))
+    let (x_min, x_max) = points.iter().fold(
+        (f64::INFINITY, f64::NEG_INFINITY),
+        |(low, high), &(x, _)| (low.min(x), high.max(x)),
+    );
+    Ok((-slope, intercept.exp(), r2, x_min.exp(), x_max.exp()))
 }
 
 #[cfg(test)]
@@ -359,7 +364,8 @@ mod tests {
         // rho = 5 * rf^-2
         let rf: Vec<f64> = (1..=10).map(|i| i as f64).collect();
         let rho: Vec<f64> = rf.iter().map(|x| 5.0 * x.powf(-2.0)).collect();
-        let (eta, mu, r2) = fit_visitation_law_impl(&rf, &rho, None, None).unwrap();
+        let (eta, mu, r2, low, high) = fit_visitation_law_impl(&rf, &rho, None, None).unwrap();
+        assert!((low - rf[0]).abs() < 1e-9 && (high - rf[rf.len() - 1]).abs() < 1e-9);
         assert!((eta - 2.0).abs() < 1e-12, "eta {eta}");
         assert!((mu - 5.0).abs() < 1e-12, "mu {mu}");
         assert!((r2 - 1.0).abs() < 1e-12, "r2 {r2}");
@@ -369,7 +375,7 @@ mod tests {
     fn non_positive_and_non_finite_points_are_excluded() {
         let rf = [1.0, 2.0, -1.0, f64::NAN, 4.0];
         let rho = [5.0, 1.25, 1.0, 1.0, 0.3125];
-        let (eta, _, _) = fit_visitation_law_impl(&rf, &rho, None, None).unwrap();
+        let (eta, ..) = fit_visitation_law_impl(&rf, &rho, None, None).unwrap();
         assert!((eta - 2.0).abs() < 1e-12, "eta {eta}");
     }
 
@@ -377,7 +383,7 @@ mod tests {
     fn the_fitting_range_can_be_restricted() {
         let rf = [1.0, 2.0, 4.0, 1e6];
         let rho = [5.0, 1.25, 0.3125, 1.0];
-        let (eta, _, _) = fit_visitation_law_impl(&rf, &rho, None, Some(10.0)).unwrap();
+        let (eta, ..) = fit_visitation_law_impl(&rf, &rho, None, Some(10.0)).unwrap();
         assert!(
             (eta - 2.0).abs() < 1e-12,
             "outlier should be excluded: {eta}"
