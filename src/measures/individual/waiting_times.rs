@@ -1,4 +1,4 @@
-//! Waiting times: the time between consecutive points of a user, in the unit of the input.
+//! Waiting times: the time between consecutive points of a user, in seconds.
 //!
 //! Batch results are `(value_starts, value_ends, values)`: user `i` owns
 //! `values[value_starts[i]..value_ends[i]]`. The `flat` variants return only `values`.

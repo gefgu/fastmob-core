@@ -14,7 +14,6 @@ use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 /// One row per edge: `(lat_origins, lng_origins, lat_dests, lng_dests, n_trips, user_indices)`.
 type MobilityNetworkData = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<u64>, Vec<usize>);
 
-/// Coordinate bits of an edge's two ends.
 /// A distinct transition: the two rows where it first happens, and how often it happens.
 struct Edge {
     origin: usize,
@@ -44,19 +43,37 @@ fn network_for_rows(
         previous_valid = Some(idx);
     }
 
-    let counts = first_occurrence_counts(transitions.len(), |order| {
+    let key = |order: usize| {
         let (origin, dest) = transitions[order];
         (bits(origin), bits(dest))
-    });
-    transitions
-        .iter()
-        .zip(counts)
-        .filter(|&(_, count)| count > 0)
-        .map(|(&(origin, dest), count)| Edge {
+    };
+    let edge = |order: usize, count: u64| {
+        let (origin, dest) = transitions[order];
+        Edge {
             origin,
             dest,
             count,
-        })
+        }
+    };
+    // Each distinct transition with where it first happens, which is the first to come up.
+    let pairs = (0..transitions.len()).map(|order| (key(order), order));
+    if let Some(groups) = grouping::hashed_groups(pairs, |_, _| {}) {
+        let mut firsts: Vec<(usize, u64)> = groups
+            .into_values()
+            .map(|(count, order)| (order, count))
+            .collect();
+        grouping::sort(&mut firsts);
+        return firsts
+            .into_iter()
+            .map(|(order, count)| edge(order, count))
+            .collect();
+    }
+    let counts = first_occurrence_counts(transitions.len(), key);
+    counts
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, count)| count > 0)
+        .map(|(order, count)| edge(order, count))
         .collect()
 }
 

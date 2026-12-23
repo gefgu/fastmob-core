@@ -1,28 +1,58 @@
-//! The location measures on a user long enough to be grouped on the thread pool, against
-//! hash maps and one pass over the rows.
+//! The location measures on a long user, against hash maps and one pass over the rows. A user
+//! whose first rows hardly repeat a place is grouped by sorting, on the thread pool when long; one
+//! whose rows do repeat is grouped in a hash table. Every test runs both.
 
 use std::collections::{HashMap, HashSet};
 
+use fastmob_core::measures::individual::home_location::home_location_from_ends_impl;
 use fastmob_core::measures::individual::individual_mobility_network::individual_mobility_network_presorted_impl;
+use fastmob_core::measures::individual::k_radius_of_gyration::k_radius_of_gyration_from_ends_impl;
 use fastmob_core::measures::individual::location_frequency::frequency_rank_presorted_impl;
 use fastmob_core::measures::individual::recency_rank::recency_rank_presorted_impl;
 use fastmob_core::measures::individual::spatial_counts::number_of_locations_from_ends_impl;
 
+use crate::common::{close, distance_km};
+
 const ROWS: usize = 70_000;
 
-/// Coordinates on a grid of about 3000 places, both signs, visited unevenly.
-fn coordinates() -> (Vec<f64>, Vec<f64>) {
+/// Moduli of `row * row` giving about 4000 places, few of them repeated early on, and about 50.
+const PLACES: [usize; 2] = [7919, 97];
+
+/// Coordinates on a grid, both signs, visited unevenly.
+fn coordinates(modulus: usize) -> (Vec<f64>, Vec<f64>) {
     (0..ROWS)
         .map(|row| {
-            let step = row * row % 7919;
-            ((step % 61) as f64 - 30.0, (step % 53) as f64 * 0.5 - 13.0)
+            let step = row * row % modulus;
+            (
+                (step % 127) as f64 * 0.5 - 30.0,
+                (step % 211) as f64 * 0.5 - 13.0,
+            )
         })
         .unzip()
 }
 
 #[test]
+fn the_two_shapes_are_on_either_side_of_the_choice() {
+    let distinct = |modulus| {
+        let (latitudes, longitudes) = coordinates(modulus);
+        (0..4096)
+            .map(|row| (latitudes[row].to_bits(), longitudes[row].to_bits()))
+            .collect::<HashSet<_>>()
+            .len()
+    };
+    assert!(distinct(PLACES[0]) > 3072);
+    assert!(distinct(PLACES[1]) <= 3072);
+}
+
+#[test]
 fn a_long_users_locations_match_hash_maps() {
-    let (latitudes, longitudes) = coordinates();
+    for modulus in PLACES {
+        locations_match_hash_maps(modulus);
+    }
+}
+
+fn locations_match_hash_maps(modulus: usize) {
+    let (latitudes, longitudes) = coordinates(modulus);
     let ends = [ROWS - 5, ROWS];
     let bits = |row: usize| (latitudes[row].to_bits(), longitudes[row].to_bits());
 
@@ -71,7 +101,13 @@ fn a_long_users_locations_match_hash_maps() {
 
 #[test]
 fn a_long_users_transitions_match_a_hash_map() {
-    let (latitudes, longitudes) = coordinates();
+    for modulus in PLACES {
+        transitions_match_a_hash_map(modulus);
+    }
+}
+
+fn transitions_match_a_hash_map(modulus: usize) {
+    let (latitudes, longitudes) = coordinates(modulus);
     let bits = |row: usize| (latitudes[row].to_bits(), longitudes[row].to_bits());
 
     for self_loops in [false, true] {
@@ -104,6 +140,79 @@ fn a_long_users_transitions_match_a_hash_map() {
                 (to_lat[edge].to_bits(), to_lng[edge].to_bits()),
             );
             assert_eq!((found, counts[edge]), (*key, trips[key]));
+        }
+    }
+}
+
+#[test]
+fn a_long_users_home_is_the_most_visited_night_place() {
+    let hours: Vec<f64> = (0..ROWS).map(|row| (row % 24) as f64).collect();
+    for modulus in PLACES {
+        let (latitudes, longitudes) = coordinates(modulus);
+        let mut visits: HashMap<(u64, u64), u64> = HashMap::new();
+        for row in (0..ROWS).filter(|&row| hours[row] >= 22.0 || hours[row] < 7.0) {
+            *visits
+                .entry((latitudes[row].to_bits(), longitudes[row].to_bits()))
+                .or_default() += 1;
+        }
+        // Most visits, then the smallest latitude and longitude.
+        let (lat, lng) = visits
+            .iter()
+            .map(|(&(lat, lng), &count)| (count, f64::from_bits(lat), f64::from_bits(lng)))
+            .max_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then(b.1.total_cmp(&a.1))
+                    .then(b.2.total_cmp(&a.2))
+            })
+            .map(|(_, lat, lng)| (lat, lng))
+            .unwrap();
+
+        let (lats, lngs) =
+            home_location_from_ends_impl(&latitudes, &longitudes, &hours, &[ROWS], 22.0, 7.0)
+                .unwrap();
+        assert_eq!((lats, lngs), (vec![lat], vec![lng]));
+    }
+}
+
+#[test]
+fn a_long_users_k_radius_covers_the_places_visited_most_and_first() {
+    // Times out of row order, so that the first visit of a place is not its first row.
+    let times: Vec<f64> = (0..ROWS).map(|row| (row * 31 % ROWS) as f64).collect();
+    for modulus in PLACES {
+        let (latitudes, longitudes) = coordinates(modulus);
+        let mut places: HashMap<(u64, u64), (u64, f64)> = HashMap::new();
+        for row in 0..ROWS {
+            let place = places
+                .entry((latitudes[row].to_bits(), longitudes[row].to_bits()))
+                .or_insert((0, f64::INFINITY));
+            place.0 += 1;
+            place.1 = place.1.min(times[row]);
+        }
+        let mut ranked: Vec<_> = places.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.1.1.total_cmp(&b.1.1)));
+
+        for k in [1, 3, 40] {
+            let top: Vec<(f64, f64, f64)> = ranked[..k]
+                .iter()
+                .map(|&((lat, lng), (count, _))| {
+                    (f64::from_bits(lat), f64::from_bits(lng), count as f64)
+                })
+                .collect();
+            let total: f64 = top.iter().map(|place| place.2).sum();
+            let centre = (
+                top.iter().map(|p| p.0 * p.2).sum::<f64>() / total,
+                top.iter().map(|p| p.1 * p.2).sum::<f64>() / total,
+            );
+            let mean_square = top
+                .iter()
+                .map(|p| p.2 * distance_km((p.0, p.1), centre).powi(2))
+                .sum::<f64>()
+                / total;
+
+            let found =
+                k_radius_of_gyration_from_ends_impl(&latitudes, &longitudes, &times, &[ROWS], k)
+                    .unwrap();
+            close(found[0], mean_square.sqrt());
         }
     }
 }

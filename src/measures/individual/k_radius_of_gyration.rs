@@ -54,31 +54,41 @@ fn k_radius_of_rows<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
     timestamps: &[T],
-    rows: impl Iterator<Item = usize>,
+    rows: impl Iterator<Item = usize> + Clone,
     k: usize,
 ) -> f64 {
-    // A visit's location, then its time and row: sorting puts each location's first visit first.
-    let mut visits = Vec::with_capacity(rows.size_hint().1.unwrap_or(0));
-    visits.extend(rows.map(|idx| {
+    // A visit's location, then its time and row: the smallest of these is the first visit.
+    let row_count = rows.size_hint().1.unwrap_or(0);
+    let pairs = rows.map(|idx| {
         let key = grouping::coordinate_key(latitudes[idx], longitudes[idx]);
         let time = grouping::total_order_bits(timestamps[idx].to_seconds().to_bits() as i64);
-        (key, time, idx)
-    }));
-    grouping::sort(&mut visits);
+        (key, (time, idx))
+    });
+    let location = |visits: u64, first_row: usize| Location {
+        lat: latitudes[first_row],
+        lng: longitudes[first_row],
+        visits,
+        first_time: timestamps[first_row].to_seconds(),
+        first_row,
+    };
 
-    let mut ranked: Vec<Location> = visits
-        .chunk_by(|a, b| a.0 == b.0)
-        .map(|run| {
-            let (_, _, first_row) = run[0];
-            Location {
-                lat: latitudes[first_row],
-                lng: longitudes[first_row],
-                visits: run.len() as u64,
-                first_time: timestamps[first_row].to_seconds(),
-                first_row,
-            }
-        })
-        .collect();
+    let hashed =
+        grouping::hashed_groups(pairs.clone(), |first, later| *first = (*first).min(later));
+    let mut ranked: Vec<Location> = match hashed {
+        Some(groups) => groups
+            .into_values()
+            .map(|(visits, (_, first_row))| location(visits, first_row))
+            .collect(),
+        None => {
+            let mut visits = Vec::with_capacity(row_count);
+            visits.extend(pairs);
+            grouping::sort(&mut visits);
+            visits
+                .chunk_by(|a, b| a.0 == b.0)
+                .map(|run| location(run.len() as u64, run[0].1.1))
+                .collect()
+        }
+    };
 
     // Most visited first, then first visited. Only the top `k` need their order.
     let by_rank = |left: &Location, right: &Location| {

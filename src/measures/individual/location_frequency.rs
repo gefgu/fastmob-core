@@ -48,18 +48,27 @@ fn count_locations(
     latitudes: &[f64],
     longitudes: &[f64],
     row_count: usize,
-    rows: impl Iterator<Item = usize>,
+    rows: impl Iterator<Item = usize> + Clone,
 ) -> UserLocations {
-    let mut keys = Vec::with_capacity(row_count);
-    keys.extend(rows.filter_map(|idx| {
+    let visits = rows.filter_map(|idx| {
         let (lat, lng) = (latitudes[idx], longitudes[idx]);
         (lat.is_finite() && lng.is_finite()).then(|| grouping::coordinate_key(lat, lng))
-    }));
-    grouping::sort(&mut keys);
-    let mut counts: Vec<(Reverse<u64>, (i64, i64))> = keys
-        .chunk_by(|a, b| a == b)
-        .map(|run| (Reverse(run.len() as u64), run[0]))
-        .collect();
+    });
+    let mut counts: Vec<(Reverse<u64>, (i64, i64))> =
+        match grouping::hashed_groups(visits.clone().map(|key| (key, ())), |_, ()| {}) {
+            Some(groups) => groups
+                .into_iter()
+                .map(|(key, (count, ()))| (Reverse(count), key))
+                .collect(),
+            None => {
+                let mut keys = Vec::with_capacity(row_count);
+                keys.extend(visits);
+                grouping::sort(&mut keys);
+                keys.chunk_by(|a, b| a == b)
+                    .map(|run| (Reverse(run.len() as u64), run[0]))
+                    .collect()
+            }
+        };
     grouping::sort(&mut counts);
     counts
         .into_iter()

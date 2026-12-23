@@ -256,13 +256,12 @@ pub fn median_slice_in_place(v: &mut [f64]) -> f64 {
 /// is not read to the end.
 pub fn all_finite(values: &[f64]) -> bool {
     const CHUNK: usize = 1 << 13;
-    values.par_chunks(CHUNK).all(|chunk| {
-        let mut bad = 0u8;
-        for &value in chunk {
-            bad |= !value.is_finite() as u8;
-        }
-        bad == 0
-    })
+    values.par_chunks(CHUNK).all(finite)
+}
+
+/// [`all_finite`] on the calling thread, for a kernel that already works one user at a time.
+pub(crate) fn finite(values: &[f64]) -> bool {
+    values.iter().fold(true, |ok, v| ok & v.is_finite())
 }
 
 /// Rows of user `i` for cumulative `ends` (`usize` or `u64` offsets).
@@ -327,9 +326,9 @@ pub(crate) fn par_for_each_range_mut<T: Send>(
     });
 }
 
-/// Debug-build check for kernels that write results through raw pointers from several threads:
-/// every row index must be in bounds and appear at most once, or two users would write to the
-/// same slot (a data race).
+/// Debug-build check for kernels that write one result per row index from several threads: every
+/// index must be in bounds and appear at most once, or the value of a row listed twice would depend
+/// on which thread wrote last.
 pub fn debug_assert_unique_indices(n: usize, indices: &[usize]) {
     if cfg!(debug_assertions) {
         let mut seen = vec![false; n];

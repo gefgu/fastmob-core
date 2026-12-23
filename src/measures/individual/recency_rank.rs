@@ -37,21 +37,31 @@ fn distinct_locations(
     longitudes: &[f64],
     valid_rows: Option<&[bool]>,
     row_count: usize,
-    rows_latest_first: impl Iterator<Item = usize>,
+    rows_latest_first: impl Iterator<Item = usize> + Clone,
 ) -> Vec<(f64, f64)> {
-    // A location's key, then when it came up: sorting puts its latest visit first.
-    let mut visits = Vec::with_capacity(row_count);
-    visits.extend(
-        rows_latest_first
-            .filter(|&idx| is_valid_point(latitudes, longitudes, valid_rows, idx))
-            .enumerate()
-            .map(|(order, idx)| {
-                let key = grouping::coordinate_key(latitudes[idx], longitudes[idx]);
-                (key, order)
-            }),
-    );
-    grouping::sort(&mut visits);
-    visits.dedup_by_key(|visit| visit.0);
+    // A location's key, then when it came up.
+    let pairs = rows_latest_first
+        .filter(|&idx| is_valid_point(latitudes, longitudes, valid_rows, idx))
+        .enumerate()
+        .map(|(order, idx)| {
+            let key = grouping::coordinate_key(latitudes[idx], longitudes[idx]);
+            (key, order)
+        });
+    // Each location with its latest visit, which is the first to come up.
+    let mut visits: Vec<((i64, i64), usize)> =
+        match grouping::hashed_groups(pairs.clone(), |_, _| {}) {
+            Some(groups) => groups
+                .into_iter()
+                .map(|(key, (_, order))| (key, order))
+                .collect(),
+            None => {
+                let mut visits = Vec::with_capacity(row_count);
+                visits.extend(pairs);
+                grouping::sort(&mut visits);
+                visits.dedup_by_key(|visit| visit.0);
+                visits
+            }
+        };
     grouping::sort_by(&mut visits, |a, b| a.1.cmp(&b.1));
     visits
         .into_iter()

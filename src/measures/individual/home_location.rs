@@ -1,6 +1,8 @@
 //! Home location: the coordinates each user visits most at night, or most overall for users
 //! with no night visit (as in scikit-mobility).
 
+use std::cmp::Reverse;
+
 use rayon::prelude::*;
 
 use crate::utils::grouping;
@@ -50,21 +52,29 @@ fn best_location(
     night: &NightWindow,
 ) -> (f64, f64) {
     let has_night = rows.clone().any(|idx| night.contains(inputs.hours[idx]));
-    let mut keys = Vec::with_capacity(rows.size_hint().1.unwrap_or(0));
-    keys.extend(
-        rows.filter(|&idx| !has_night || night.contains(inputs.hours[idx]))
-            .map(|idx| grouping::coordinate_key(inputs.latitudes[idx], inputs.longitudes[idx])),
-    );
-    grouping::sort(&mut keys);
+    let row_count = rows.size_hint().1.unwrap_or(0);
+    let visits = rows
+        .filter(|&idx| !has_night || night.contains(inputs.hours[idx]))
+        .map(|idx| grouping::coordinate_key(inputs.latitudes[idx], inputs.longitudes[idx]));
 
     // The most visited location; among equals the lowest latitude, then longitude, which is the
-    // first of them here.
-    keys.chunk_by(|a, b| a == b)
-        .fold(None, |best: Option<&[(i64, i64)]>, run| match best {
-            Some(best) if best.len() >= run.len() => Some(best),
-            _ => Some(run),
-        })
-        .map(|run| grouping::key_coordinates(run[0]))
+    // lowest key.
+    let hashed = grouping::hashed_groups(visits.clone().map(|key| (key, ())), |_, ()| {});
+    let best = match hashed {
+        Some(groups) => groups
+            .into_iter()
+            .max_by_key(|&(key, (count, ()))| (count, Reverse(key)))
+            .map(|(key, _)| key),
+        None => {
+            let mut keys = Vec::with_capacity(row_count);
+            keys.extend(visits);
+            grouping::sort(&mut keys);
+            keys.chunk_by(|a, b| a == b)
+                .max_by_key(|run| (run.len(), Reverse(run[0])))
+                .map(|run| run[0])
+        }
+    };
+    best.map(grouping::key_coordinates)
         .unwrap_or((f64::NAN, f64::NAN))
 }
 

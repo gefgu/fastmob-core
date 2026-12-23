@@ -56,9 +56,7 @@ pub(crate) fn validate_times_len<T: Timestamp>(
     timestamps: &[T],
 ) -> Result<(), String> {
     if timestamps.len() != latitudes.len() {
-        return Err(
-            "latitudes, longitudes, and timestamps_s must have the same length".to_string(),
-        );
+        return Err("latitudes, longitudes, and timestamps must have the same length".to_string());
     }
     Ok(())
 }

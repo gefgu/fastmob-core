@@ -1,14 +1,66 @@
-//! Grouping a user's rows by sorting them, and joining per-user results into columns.
+//! Grouping a user's rows by key, and joining per-user results into columns.
 //!
-//! A sort reads memory in order and, for one long user, runs on the thread pool; a hash table of
-//! mostly distinct coordinates does neither.
+//! A hash table is fastest while it stays small: where keys repeat (snapped or check-in
+//! coordinates) or the user has few rows. For a long user whose keys are mostly distinct (GPS
+//! traces), sorting them is: a sort reads memory in order and runs on the thread pool; a large hash
+//! table does neither. [`hashed_groups`] chooses from the number of rows and the first keys.
 
 use std::cmp::Ordering;
+use std::collections::hash_map::Entry;
+use std::hash::Hash;
 
 use rayon::prelude::*;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 /// Shorter slices are sorted and filled by the calling thread.
 pub(crate) const PARALLEL_MIN_LEN: usize = 1 << 14;
+
+/// Inputs shorter than this are hashed whatever their keys.
+const SORT_MIN_LEN: usize = 1 << 15;
+
+/// Keys of a longer input read before deciding whether to go on hashing.
+const SAMPLE_LEN: usize = 1 << 12;
+
+/// The most distinct keys a sample may hold and still be hashed. GPS traces hold more than this
+/// (GeoLife's users almost all above 0.85 of the sample); places that are revisited far fewer.
+const SAMPLE_MAX_DISTINCT: usize = SAMPLE_LEN * 3 / 4;
+
+/// Groups `(key, value)` pairs in a hash table: each key with the number of its pairs and their
+/// values folded by `merge`, in no particular order. `None` when the input has [`SORT_MIN_LEN`]
+/// pairs or more (by its size hint) and more than three quarters of the first [`SAMPLE_LEN`] keys
+/// are distinct: the caller should then sort instead.
+pub(crate) fn hashed_groups<K: Hash + Eq, V>(
+    mut pairs: impl Iterator<Item = (K, V)>,
+    merge: impl Fn(&mut V, V),
+) -> Option<FxHashMap<K, (u64, V)>> {
+    let rows = pairs.size_hint().1.unwrap_or(usize::MAX);
+    // Room for every key of a short input, which then needs no rehash.
+    let capacity = rows.min(SORT_MIN_LEN);
+    let mut groups: FxHashMap<K, (u64, V)> =
+        FxHashMap::with_capacity_and_hasher(capacity, FxBuildHasher);
+    let add = |groups: &mut FxHashMap<K, (u64, V)>, key, value| match groups.entry(key) {
+        Entry::Occupied(mut group) => {
+            let (count, merged) = group.get_mut();
+            *count += 1;
+            merge(merged, value);
+        }
+        Entry::Vacant(group) => {
+            group.insert((1, value));
+        }
+    };
+
+    if rows >= SORT_MIN_LEN {
+        for (key, value) in pairs.by_ref().take(SAMPLE_LEN) {
+            add(&mut groups, key, value);
+        }
+        if groups.len() > SAMPLE_MAX_DISTINCT {
+            return None;
+        }
+    }
+    // `for_each` rather than `for`: it compiles to a tighter loop over a chain of adapters.
+    pairs.for_each(|(key, value)| add(&mut groups, key, value));
+    Some(groups)
+}
 
 /// The bits of an `f64` as an `i64` that orders like [`f64::total_cmp`]. It is its own inverse.
 pub(crate) fn total_order_bits(bits: i64) -> i64 {
@@ -50,7 +102,19 @@ pub(crate) fn column<T: Sync, U: Copy + Default + Send>(
     per_user: &[Vec<T>],
     value: impl Fn(usize, usize, &T) -> U + Sync,
 ) -> Vec<U> {
-    let total = per_user.iter().map(Vec::len).sum();
+    let total: usize = per_user.iter().map(Vec::len).sum();
+    if total < PARALLEL_MIN_LEN {
+        let mut out = Vec::with_capacity(total);
+        for (user, items) in per_user.iter().enumerate() {
+            out.extend(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(position, item)| value(user, position, item)),
+            );
+        }
+        return out;
+    }
     let mut out = vec![U::default(); total];
     let mut rest = out.as_mut_slice();
     let mut slots = Vec::with_capacity(per_user.len());
@@ -64,11 +128,19 @@ pub(crate) fn column<T: Sync, U: Copy + Default + Send>(
         .zip(per_user)
         .enumerate()
         .for_each(|(user, (slot, items))| {
-            slot.par_iter_mut()
-                .zip(items)
-                .enumerate()
-                .with_min_len(PARALLEL_MIN_LEN)
-                .for_each(|(position, (out, item))| *out = value(user, position, item));
+            let fill = |(position, (out, item)): (usize, (&mut U, &T))| {
+                *out = value(user, position, item);
+            };
+            // Splitting a short user's items would cost more than filling them.
+            if items.len() < PARALLEL_MIN_LEN {
+                slot.iter_mut().zip(items).enumerate().for_each(fill);
+            } else {
+                slot.par_iter_mut()
+                    .zip(items)
+                    .enumerate()
+                    .with_min_len(PARALLEL_MIN_LEN)
+                    .for_each(fill);
+            }
         });
     out
 }
@@ -89,6 +161,26 @@ pub(crate) fn column_bounds<T>(per_user: &[Vec<T>]) -> (Vec<usize>, Vec<usize>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_are_hashed_unless_a_long_input_hardly_repeats_them() {
+        let merge = |first: &mut usize, later: usize| *first = (*first).min(later);
+        let long = SORT_MIN_LEN * 2;
+        let pairs = |len: usize, modulus: usize| (0..len).map(move |i| (i % modulus, i));
+
+        let groups = hashed_groups(pairs(long, 3), merge).unwrap();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[&1], ((long / 3) as u64, 1));
+        // Half of the sample distinct is still worth hashing.
+        assert!(hashed_groups(pairs(long, SAMPLE_LEN / 2), merge).is_some());
+        assert!(hashed_groups(pairs(long, long), merge).is_none());
+        // A short input is hashed whatever its keys.
+        let short = SORT_MIN_LEN - 1;
+        assert_eq!(
+            hashed_groups(pairs(short, short), merge).unwrap().len(),
+            short
+        );
+    }
 
     #[test]
     fn coordinate_keys_order_like_total_cmp_and_give_the_values_back() {

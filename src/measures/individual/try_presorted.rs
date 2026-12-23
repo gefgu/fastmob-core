@@ -13,7 +13,9 @@ use super::radius_of_gyration::Centre;
 use super::time_ordering::non_decreasing;
 use crate::constants::NULL_SENTINEL;
 use crate::utils::haversine::{adjacent_haversine_distances_into_km, haversine_km};
-use crate::utils::helpers::{is_valid_point, user_range, validate_coord_ends, validate_mask};
+use crate::utils::helpers::{
+    finite, is_valid_point, user_range, validate_coord_ends, validate_mask,
+};
 
 /// Jumps checked and measured at a time.
 const BLOCK: usize = 1 << 10;
@@ -53,10 +55,6 @@ fn jump_pieces(ends: &[usize]) -> Vec<Piece> {
 }
 
 /// `true` if every value is finite. Branch-free so that it vectorizes.
-fn finite(values: &[f64]) -> bool {
-    values.iter().fold(true, |ok, v| ok & v.is_finite())
-}
-
 /// Calls `f` with the jumps of `piece` a block at a time, each with the position of its first one
 /// within the piece. `None` if a point is not finite or time goes backwards.
 fn for_each_block(

@@ -2,8 +2,10 @@
 
 ## 0.3.1
 
-The public API of 0.3.0 is unchanged apart from the additions below. Several results and error
-cases differ.
+No public function of 0.3.0 was removed. Several results and error cases differ, and some calls
+need a type written out: the timed kernels and a few others became generic, so the compiler can no
+longer infer the type of an empty literal or of a `collect()` passed straight in, as in
+`waiting_times_impl(&[], &[])` or `real_entropy_users(ids.collect(), ranges, false)`.
 
 ### Memory safety
 
@@ -102,9 +104,11 @@ Other results:
   distributions, with a vectorised logarithm (`fearless_simd`) and individual values summed on
   several threads.
 - Location frequency, frequency and recency rank, number of locations, home location, k-radius of
-  gyration and the individual mobility network group each user's rows by sorting them instead of
-  hashing into a table sized for every row, sort one long user on several threads, and build their
-  output columns in parallel. The results are the same.
+  gyration and the individual mobility network no longer hash every user into a table sized for
+  every row: a long user whose coordinates are mostly distinct, as in a GPS trace, is grouped by
+  sorting, on several threads, and the output columns of long users are built in parallel. The
+  results are the same. Where users revisit only a few places they can take up to about 2 ms per
+  million rows longer than before.
 - Douglas-Peucker, Chan-Chin and Imai-Iri use several threads within one long trajectory: the
   two sides of a split and the two walks run side by side, and the paths of the corridor methods
   are followed from several starts at once. The kept points are the same.

@@ -29,9 +29,7 @@ pub fn mean_square_displacement_indexed_impl<T: Timestamp>(
     validate_indexed_coord_ends(latitudes, longitudes, indices, ends)?;
     validate_mask(valid_rows, latitudes.len(), "coordinates")?;
     if latitudes.len() != timestamps.len() {
-        return Err(
-            "timestamps_s must have the same length as latitudes and longitudes".to_string(),
-        );
+        return Err("timestamps must have the same length as latitudes and longitudes".to_string());
     }
     // One squared distance per user with a usable row, found in parallel.
     let squared: Vec<Option<f64>> = (0..ends.len())

@@ -150,7 +150,7 @@ pub fn validate_equal_lengths(arrays: &[(&str, usize)]) -> Result<usize, String>
 /// row does (origin constrained). With `out_format == "flows"` the probabilities are scaled by
 /// the outflows (total or per origin).
 ///
-/// Panics if the input is empty.
+/// Empty input gives an empty matrix.
 pub fn gravity_matrix_impl(
     lats: &[f64],
     lons: &[f64],

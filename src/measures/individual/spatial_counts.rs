@@ -9,15 +9,19 @@ use crate::utils::{
     validate_indexed_ends, validate_ranges,
 };
 
-/// Distinct coordinate pairs among `rows`; `row_count` sizes the hash set.
+/// Distinct coordinate pairs among `rows`; `row_count` is how many rows to expect.
 fn count_distinct(
     latitudes: &[f64],
     longitudes: &[f64],
     row_count: usize,
-    rows: impl Iterator<Item = usize>,
+    rows: impl Iterator<Item = usize> + Clone,
 ) -> u64 {
+    let visits = rows.map(|idx| grouping::coordinate_key(latitudes[idx], longitudes[idx]));
+    if let Some(groups) = grouping::hashed_groups(visits.clone().map(|key| (key, ())), |_, ()| {}) {
+        return groups.len() as u64;
+    }
     let mut keys = Vec::with_capacity(row_count);
-    keys.extend(rows.map(|idx| grouping::coordinate_key(latitudes[idx], longitudes[idx])));
+    keys.extend(visits);
     grouping::sort(&mut keys);
     keys.chunk_by(|a, b| a == b).count() as u64
 }
