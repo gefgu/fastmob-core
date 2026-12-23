@@ -6,9 +6,11 @@
 use rayon::prelude::*;
 use std::time::Instant;
 
-use super::{fill_per_user, flatten_per_user};
-use crate::utils::haversine::{adjacent_haversine_distances_into_km, haversine_km};
-use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
+use super::{fill_per_user, flatten_per_user, valid_points};
+use crate::utils::haversine::{
+    adjacent_haversine_distances_into_km, adjacent_haversine_distances_km, haversine_km,
+};
+use crate::utils::helpers::{user_range, validate_mask};
 use crate::utils::{ranges_from_ends, validate_coord_ranges, validate_indexed_coord_ends_u64};
 
 type JumpLengthsPresortedResult = Result<(Vec<usize>, Vec<usize>, Vec<f64>), String>;
@@ -21,10 +23,6 @@ pub fn write_jump_lengths_presorted_range(
     end: usize,
     out: &mut [f64],
 ) {
-    if end - start < 2 {
-        return;
-    }
-
     adjacent_haversine_distances_into_km(latitudes, longitudes, start, end, out);
 }
 
@@ -43,21 +41,21 @@ pub fn jump_lengths_for_indexed_range(
 ) -> Vec<f64> {
     let start = usize::try_from(start).expect("jump range start must fit usize");
     let end = usize::try_from(end).expect("jump range end must fit usize");
-    let mut valid = Vec::with_capacity(end.saturating_sub(start));
-    for &idx in &indices[start..end] {
-        let row = usize::try_from(idx).expect("row index must fit usize");
-        if is_valid_point(latitudes, longitudes, valid_rows, row) {
-            valid.push((latitudes[row], longitudes[row]));
-        }
-    }
-
-    if valid.len() < 2 {
-        return Vec::new();
-    }
+    let rows = indices[start..end]
+        .iter()
+        .map(|&idx| usize::try_from(idx).expect("row index must fit usize"));
+    let valid: Vec<usize> = valid_points(latitudes, longitudes, valid_rows, rows).collect();
 
     valid
         .windows(2)
-        .map(|pair| haversine_km(pair[0].0, pair[0].1, pair[1].0, pair[1].1))
+        .map(|pair| {
+            haversine_km(
+                latitudes[pair[0]],
+                longitudes[pair[0]],
+                latitudes[pair[1]],
+                longitudes[pair[1]],
+            )
+        })
         .collect()
 }
 
@@ -148,20 +146,10 @@ pub fn jump_lengths_km(latitudes: Vec<f64>, longitudes: Vec<f64>) -> Result<Vec<
         return Err("latitudes and longitudes must have the same length".to_string());
     }
 
-    if latitudes.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let coords: Vec<(f64, f64)> = latitudes.into_iter().zip(longitudes).collect();
-
-    let lengths: Vec<f64> = (0..coords.len().saturating_sub(1))
-        .into_par_iter()
-        .map(|idx| {
-            let (lat1, lon1) = coords[idx];
-            let (lat2, lon2) = coords[idx + 1];
-            haversine_km(lat1, lon1, lat2, lon2)
-        })
-        .collect();
-
-    Ok(lengths)
+    Ok(adjacent_haversine_distances_km(
+        &latitudes,
+        &longitudes,
+        0,
+        latitudes.len(),
+    ))
 }

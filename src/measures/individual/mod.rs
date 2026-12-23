@@ -60,15 +60,12 @@ fn flatten_per_user(groups: Vec<Vec<f64>>) -> (Vec<usize>, Vec<usize>, Vec<f64>)
     (value_starts, value_ends, values)
 }
 
-/// The rows listed in `indices` that hold a usable point, in the same order.
+/// The rows that hold a usable point, in the same order.
 fn valid_points<'a>(
     latitudes: &'a [f64],
     longitudes: &'a [f64],
     valid_rows: Option<&'a [bool]>,
-    indices: &'a [usize],
+    rows: impl Iterator<Item = usize> + 'a,
 ) -> impl Iterator<Item = usize> + 'a {
-    indices
-        .iter()
-        .copied()
-        .filter(move |&idx| is_valid_point(latitudes, longitudes, valid_rows, idx))
+    rows.filter(move |&idx| is_valid_point(latitudes, longitudes, valid_rows, idx))
 }

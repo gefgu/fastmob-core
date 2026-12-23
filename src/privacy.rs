@@ -9,10 +9,12 @@ use std::cmp::Reverse;
 use std::hash::Hash;
 
 use h3o::{CellIndex, LatLng};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::preprocessing::h3::INVALID_CELL;
-use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
+use crate::utils::helpers::{
+    is_valid_point, user_range, validate_coord_ends, validate_indexed_coord_ends, validate_mask,
+};
 
 /// `row_indices` value for items that stand for a location rather than one input row.
 const NO_ROW: usize = usize::MAX;
@@ -39,21 +41,8 @@ enum UserValues {
     Metrics(Vec<MetricObs>),
 }
 
-/// A user indexed for fast matching against attacker knowledge.
-enum PreparedCandidate<'a> {
-    Observations {
-        values: &'a [Obs],
-        locations: FxHashMap<u64, usize>,
-        location_times: FxHashMap<(u64, u32), usize>,
-    },
-    Metrics {
-        locations: FxHashSet<u64>,
-        metrics: FxHashMap<u64, f64>,
-    },
-}
-
-/// One combination of attacker knowledge, indexed for matching.
-enum PreparedInstance<'a> {
+/// The values of a user, or of one combination of attacker knowledge, indexed for matching.
+enum Prepared<'a> {
     Observations {
         values: &'a [Obs],
         locations: FxHashMap<u64, usize>,
@@ -61,7 +50,7 @@ enum PreparedInstance<'a> {
     },
     Metrics {
         values: &'a [MetricObs],
-        locations: FxHashSet<u64>,
+        metrics: FxHashMap<u64, f64>,
     },
 }
 
@@ -147,8 +136,9 @@ fn validate_inputs(
     valid_rows: Option<&[bool]>,
     location_ids: &[u64],
 ) -> Result<(), String> {
-    if latitudes.len() != longitudes.len() {
-        return Err("latitudes and longitudes must have the same length".to_string());
+    match indices {
+        Some(indices) => validate_indexed_coord_ends(latitudes, longitudes, indices, ends)?,
+        None => validate_coord_ends(latitudes, longitudes, ends)?,
     }
     if let Some(time_keys) = time_keys
         && time_keys.len() != latitudes.len()
@@ -158,25 +148,6 @@ fn validate_inputs(
     validate_mask(valid_rows, latitudes.len(), "coordinates")?;
     if location_ids.len() != latitudes.len() {
         return Err("location_ids and coordinates must have the same length".to_string());
-    }
-
-    let mut previous = 0usize;
-    let max_end = indices.map_or(latitudes.len(), <[usize]>::len);
-    for &end in ends {
-        if end < previous {
-            return Err("range ends must be monotonically non-decreasing".to_string());
-        }
-        if end > max_end {
-            return Err("range end must be within input bounds".to_string());
-        }
-        previous = end;
-    }
-    if let Some(indices) = indices {
-        for &idx in indices {
-            if idx >= latitudes.len() {
-                return Err("index must be within coordinate array bounds".to_string());
-            }
-        }
     }
     Ok(())
 }
@@ -318,57 +289,29 @@ fn combination_positions(n: usize, k: usize) -> Vec<Vec<usize>> {
     out
 }
 
-fn loc_multiset(obs: &[Obs]) -> FxHashMap<u64, usize> {
+/// How many times each key occurs.
+fn multiset<K: Eq + Hash>(keys: impl Iterator<Item = K>) -> FxHashMap<K, usize> {
     let mut counts = FxHashMap::default();
-    for item in obs {
-        *counts.entry(item.location).or_insert(0) += 1;
+    for key in keys {
+        *counts.entry(key).or_insert(0) += 1;
     }
     counts
 }
 
-fn loc_time_multiset(obs: &[Obs]) -> FxHashMap<(u64, u32), usize> {
-    let mut counts = FxHashMap::default();
-    for item in obs {
-        *counts.entry((item.location, item.time_key)).or_insert(0) += 1;
-    }
-    counts
-}
-
-fn metric_map(values: &[MetricObs]) -> FxHashMap<u64, f64> {
-    let mut out = FxHashMap::default();
-    for value in values {
-        out.insert(value.location, value.value);
-    }
-    out
-}
-
-fn prepare_candidates(values: &[UserValues]) -> Vec<PreparedCandidate<'_>> {
-    values
-        .iter()
-        .map(|value| match value {
-            UserValues::Observations(observations) => PreparedCandidate::Observations {
-                values: observations,
-                locations: loc_multiset(observations),
-                location_times: loc_time_multiset(observations),
-            },
-            UserValues::Metrics(metrics) => PreparedCandidate::Metrics {
-                locations: metrics.iter().map(|item| item.location).collect(),
-                metrics: metric_map(metrics),
-            },
-        })
-        .collect()
-}
-
-fn prepare_instance(values: &UserValues) -> PreparedInstance<'_> {
+/// Indexes the values of a user, or one combination of them, for matching.
+fn prepare(values: &UserValues) -> Prepared<'_> {
     match values {
-        UserValues::Observations(items) => PreparedInstance::Observations {
+        UserValues::Observations(items) => Prepared::Observations {
             values: items,
-            locations: loc_multiset(items),
-            location_times: loc_time_multiset(items),
+            locations: multiset(items.iter().map(|item| item.location)),
+            location_times: multiset(items.iter().map(|item| (item.location, item.time_key))),
         },
-        UserValues::Metrics(items) => PreparedInstance::Metrics {
+        UserValues::Metrics(items) => Prepared::Metrics {
             values: items,
-            locations: items.iter().map(|item| item.location).collect(),
+            metrics: items
+                .iter()
+                .map(|item| (item.location, item.value))
+                .collect(),
         },
     }
 }
@@ -449,56 +392,40 @@ fn matches_proportion(
 /// Could `candidate` be the user the attacker knows `instance` about?
 fn candidate_matches(
     kind: AttackKind,
-    instance: &PreparedInstance<'_>,
-    candidate: &PreparedCandidate<'_>,
+    instance: &Prepared<'_>,
+    candidate: &Prepared<'_>,
     tolerance: f64,
 ) -> bool {
-    match (kind, instance, candidate) {
+    match (instance, candidate) {
         (
-            AttackKind::Location,
-            PreparedInstance::Observations {
-                locations: required,
-                ..
+            Prepared::Observations {
+                values: known,
+                locations: known_locations,
+                location_times: known_times,
             },
-            PreparedCandidate::Observations { locations, .. },
-        ) => contains_all(required, locations),
-        (
-            AttackKind::Sequence,
-            PreparedInstance::Observations {
-                values: instance, ..
+            Prepared::Observations {
+                values,
+                locations,
+                location_times,
             },
-            PreparedCandidate::Observations { values, .. },
-        ) => matches_sequence(instance, values),
-        (
-            AttackKind::Time,
-            PreparedInstance::Observations {
-                location_times: required,
-                ..
-            },
-            PreparedCandidate::Observations { location_times, .. },
-        ) => contains_all(required, location_times),
-        (
-            AttackKind::UniqueLocation | AttackKind::HomeWork,
-            PreparedInstance::Metrics {
-                locations: required,
-                ..
-            },
-            PreparedCandidate::Metrics { locations, .. },
-        ) => required.is_subset(locations),
-        (
-            AttackKind::Frequency | AttackKind::Probability,
-            PreparedInstance::Metrics {
-                values: instance, ..
-            },
-            PreparedCandidate::Metrics { metrics, .. },
-        ) => matches_metric_tolerance(instance, metrics, tolerance),
-        (
-            AttackKind::Proportion,
-            PreparedInstance::Metrics {
-                values: instance, ..
-            },
-            PreparedCandidate::Metrics { metrics, .. },
-        ) => matches_proportion(instance, metrics, tolerance),
+        ) => match kind {
+            AttackKind::Location => contains_all(known_locations, locations),
+            AttackKind::Sequence => matches_sequence(known, values),
+            AttackKind::Time => contains_all(known_times, location_times),
+            _ => false,
+        },
+        (Prepared::Metrics { values: known, .. }, Prepared::Metrics { metrics, .. }) => {
+            match kind {
+                AttackKind::UniqueLocation | AttackKind::HomeWork => known
+                    .iter()
+                    .all(|item| metrics.contains_key(&item.location)),
+                AttackKind::Frequency | AttackKind::Probability => {
+                    matches_metric_tolerance(known, metrics, tolerance)
+                }
+                AttackKind::Proportion => matches_proportion(known, metrics, tolerance),
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -658,7 +585,7 @@ pub fn privacy_assess_risk_impl(
         location_ids,
     );
     let values = build_values(&obs_users, attack_kind);
-    let candidates = prepare_candidates(&values);
+    let candidates: Vec<Prepared<'_>> = values.iter().map(prepare).collect();
 
     let mut normal_user_indices = Vec::new();
     let mut risks = Vec::new();
@@ -685,7 +612,7 @@ pub fn privacy_assess_risk_impl(
         let mut max_prob = 0.0f64;
         for (instance_idx, combo) in positions.iter().enumerate() {
             let instance = instance_from_positions(&values[user_idx], combo);
-            let prepared_instance = prepare_instance(&instance);
+            let prepared_instance = prepare(&instance);
             let match_count = candidates
                 .iter()
                 .filter(|candidate| {

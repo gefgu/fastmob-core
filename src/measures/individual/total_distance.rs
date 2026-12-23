@@ -65,7 +65,8 @@ pub fn total_distance_indexed_impl(
         .into_par_iter()
         .map(|i| {
             let rows = &indices[user_range(ends, i)];
-            let valid: Vec<usize> = valid_points(latitudes, longitudes, valid_rows, rows).collect();
+            let valid: Vec<usize> =
+                valid_points(latitudes, longitudes, valid_rows, rows.iter().copied()).collect();
             if valid.len() < 2 {
                 return 0.0;
             }
