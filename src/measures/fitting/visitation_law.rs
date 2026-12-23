@@ -244,6 +244,15 @@ pub fn fit_visitation_law_impl(
         return Err("At least two positive finite data points are required to fit.".to_string());
     }
 
+    let (x_min, x_max) = points.iter().fold(
+        (f64::INFINITY, f64::NEG_INFINITY),
+        |(low, high), &(x, _)| (low.min(x), high.max(x)),
+    );
+    // Not `sxx == 0.0`: the mean of equal values can round away from them.
+    if x_min == x_max {
+        return Err("rf values must not all be identical to fit a slope.".to_string());
+    }
+
     let n = points.len() as f64;
     let x_mean = points.iter().map(|(x, _)| x).sum::<f64>() / n;
     let y_mean = points.iter().map(|(_, y)| y).sum::<f64>() / n;
@@ -253,10 +262,6 @@ pub fn fit_visitation_law_impl(
         sxy += (x - x_mean) * (y - y_mean);
         sxx += (x - x_mean).powi(2);
     }
-    if sxx == 0.0 {
-        return Err("rf values must not all be identical to fit a slope.".to_string());
-    }
-
     let slope = sxy / sxx;
     let intercept = y_mean - slope * x_mean;
     let ss_res: f64 = points
@@ -270,16 +275,22 @@ pub fn fit_visitation_law_impl(
         1.0 - ss_res / ss_tot
     };
 
-    let (x_min, x_max) = points.iter().fold(
-        (f64::INFINITY, f64::NEG_INFINITY),
-        |(low, high), &(x, _)| (low.min(x), high.max(x)),
-    );
     Ok((-slope, intercept.exp(), r2, x_min.exp(), x_max.exp()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_refuses_identical_rf_whose_mean_rounds() {
+        // The mean of three equal logarithms can differ from them by one unit in the last place.
+        let rf = [1.600_751_879_699_248_4; 3];
+
+        let fit = fit_visitation_law_impl(&rf, &[1.0, 2.0, 3.0], None, None);
+
+        assert!(fit.is_err(), "{fit:?}");
+    }
 
     #[test]
     fn aggregates_count_distinct_days_and_keep_first_coordinates() {
