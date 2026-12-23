@@ -74,6 +74,9 @@ Other results:
 
 ### Performance
 
+- Interpolation counts the added points first and writes straight into the output columns, long
+  users in pieces on several threads (a random walk takes each user whole). The points are the
+  same.
 - The Kalman smoother runs one covariance recursion for both axes and writes its result straight
   into the output columns. Long trajectories smooth about four times faster; the values are the
   same.

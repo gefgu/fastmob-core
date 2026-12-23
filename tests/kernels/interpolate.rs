@@ -279,3 +279,34 @@ fn indexed_queries_skip_unusable_rows() {
     assert_eq!(format!("{:?}", indexed.0), format!("{:?}", clean.0));
     assert_eq!(format!("{:?}", indexed.1), format!("{:?}", clean.1));
 }
+
+#[test]
+fn a_long_user_is_filled_in_pieces_like_one_built_row_by_row() {
+    use InterpolationMethod::*;
+    // Longer than one piece, with gaps before rows on both sides of the cut.
+    let n = 150_000;
+    let lats: Vec<f64> = (0..n).map(|i| 40.0 + (i % 97) as f64 * 1e-4).collect();
+    let lngs: Vec<f64> = (0..n).map(|i| 2.0 + (i % 89) as f64 * 1e-4).collect();
+    let mut times = Vec::with_capacity(n);
+    let mut clock = 0.0;
+    for i in 0..n {
+        clock += if i % 3 == 0 || i == 1 << 16 {
+            30.0
+        } else {
+            5.0
+        };
+        times.push(clock);
+    }
+    for method in [Linear, CubicSpline, Kinematic, RandomWalk] {
+        let config = InterpolationConfig::new(method, 10.0, 1.0e6, 0.01, 7);
+        // The same user split over the indexed path, which fills each user in one go.
+        let order: Vec<usize> = (0..n).collect();
+        let whole =
+            interpolate_trajectory_indexed_impl(&lats, &lngs, &times, &order, &[n], None, &config)
+                .unwrap();
+        let pieced =
+            interpolate_trajectory_presorted_impl(&lats, &lngs, &times, &[n], &config).unwrap();
+        assert!(pieced.0.len() > n);
+        assert_eq!(pieced, whole, "{method:?}");
+    }
+}

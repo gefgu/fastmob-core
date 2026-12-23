@@ -8,6 +8,7 @@
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rayon::prelude::*;
+use std::ops::Range;
 use std::str::FromStr;
 
 use geo::{Destination, Haversine, Point};
@@ -214,6 +215,146 @@ fn cubic_spline_point(spline: &CubicSplineFit, t0: f64, t_new: f64) -> Option<(f
     }
 }
 
+/// Is the gap before row `i` long enough to get a point?
+fn has_gap_before(times: &[f64], i: usize, sampling_rate_s: f64) -> bool {
+    let dt = times[i] - times[i - 1];
+    dt > sampling_rate_s && dt > 0.0
+}
+
+/// Rows that `rows` of a user become: one each, plus the point added before each long gap.
+fn filled_len(times: &[f64], rows: Range<usize>, sampling_rate_s: f64) -> usize {
+    let added = (rows.start.max(1)..rows.end)
+        .filter(|&i| has_gap_before(times, i, sampling_rate_s))
+        .count();
+    rows.len() + added
+}
+
+/// One user's points in time order, with the spline through them when the method needs one.
+struct Track<'a> {
+    lats: &'a [f64],
+    lngs: &'a [f64],
+    times: &'a [f64],
+    spline: Option<CubicSplineFit>,
+}
+
+impl<'a> Track<'a> {
+    fn new(
+        lats: &'a [f64],
+        lngs: &'a [f64],
+        times: &'a [f64],
+        config: &InterpolationConfig,
+    ) -> Self {
+        let spline = if config.method == InterpolationMethod::CubicSpline && lats.len() > 1 {
+            fit_cubic_spline(times, lats, lngs)
+        } else {
+            None
+        };
+        Self {
+            lats,
+            lngs,
+            times,
+            spline,
+        }
+    }
+
+    /// `(lat, lng)` of the point added in the gap before row `i`, `sampling_rate_s` after it
+    /// starts.
+    fn point_in_gap(
+        &self,
+        i: usize,
+        config: &InterpolationConfig,
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> (f64, f64) {
+        let (lats, lngs, times) = (self.lats, self.lngs, self.times);
+        let (lat0, lng0, t0) = (lats[i - 1], lngs[i - 1], times[i - 1]);
+        let (lat1, lng1, t1) = (lats[i], lngs[i], times[i]);
+        let dt = t1 - t0;
+        let t_new = t0 + config.sampling_rate_s;
+        let frac = config.sampling_rate_s / dt;
+        let linear_point = (lat0 + (lat1 - lat0) * frac, lng0 + (lng1 - lng0) * frac);
+
+        match config.method {
+            InterpolationMethod::Linear => linear_point,
+            InterpolationMethod::CubicSpline => self
+                .spline
+                .as_ref()
+                .and_then(|s| cubic_spline_point(s, t0, t_new))
+                .unwrap_or(linear_point),
+            InterpolationMethod::Kinematic => {
+                if i >= 2 && times[i - 1] > times[i - 2] {
+                    let prev_dt = times[i - 1] - times[i - 2];
+                    let v0_lat = (lats[i - 1] - lats[i - 2]) / prev_dt;
+                    let v0_lng = (lngs[i - 1] - lngs[i - 2]) / prev_dt;
+                    let (b_lat, c_lat) = kinematic_solve(lat0, v0_lat, lat1, dt);
+                    let (b_lng, c_lng) = kinematic_solve(lng0, v0_lng, lng1, dt);
+                    let candidate = (
+                        kinematic_eval(lat0, v0_lat, b_lat, c_lat, config.sampling_rate_s),
+                        kinematic_eval(lng0, v0_lng, b_lng, c_lng, config.sampling_rate_s),
+                    );
+                    let implied_speed_kmh = haversine_km(lat0, lng0, candidate.0, candidate.1)
+                        / (config.sampling_rate_s / SECONDS_PER_HOUR);
+                    if implied_speed_kmh.is_finite() && implied_speed_kmh <= config.max_speed_kmh {
+                        candidate
+                    } else {
+                        linear_point
+                    }
+                } else {
+                    linear_point
+                }
+            }
+            InterpolationMethod::RandomWalk => {
+                if config.step_std_km <= 0.0 {
+                    linear_point
+                } else {
+                    let magnitude_km = config.step_std_km * standard_normal_sample(rng).abs();
+                    let bearing_deg = rng.gen_range(0.0_f64..360.0);
+                    let origin = Point::new(linear_point.1, linear_point.0);
+                    let destination =
+                        Haversine.destination(origin, bearing_deg, magnitude_km * 1000.0);
+                    (destination.y(), destination.x())
+                }
+            }
+        }
+    }
+
+    /// Writes `rows` and the points added before them; the output slices hold [`filled_len`]
+    /// values.
+    fn fill(
+        &self,
+        rows: Range<usize>,
+        config: &InterpolationConfig,
+        rng: &mut Xoshiro256PlusPlus,
+        out_lats: &mut [f64],
+        out_lngs: &mut [f64],
+        out_times: &mut [f64],
+    ) {
+        let mut at = 0usize;
+        for i in rows {
+            if i > 0 && has_gap_before(self.times, i, config.sampling_rate_s) {
+                (out_lats[at], out_lngs[at]) = self.point_in_gap(i, config, rng);
+                out_times[at] = self.times[i - 1] + config.sampling_rate_s;
+                at += 1;
+            }
+            out_lats[at] = self.lats[i];
+            out_lngs[at] = self.lngs[i];
+            out_times[at] = self.times[i];
+            at += 1;
+        }
+    }
+}
+
+/// Splits the next `len` values off the front of `rest`.
+fn take_front<'a, T>(rest: &mut &'a mut [T], len: usize) -> &'a mut [T] {
+    let (front, back) = std::mem::take(rest).split_at_mut(len);
+    *rest = back;
+    front
+}
+
+/// Seeds the random walk of user `user`.
+fn user_rng(config: &InterpolationConfig, user: usize) -> Xoshiro256PlusPlus {
+    Xoshiro256PlusPlus::seed_from_u64(config.seed.wrapping_add(user as u64))
+}
+
 /// Fills one user's gaps. The points must be in time order.
 ///
 /// Returns `(lats, lngs, times)`: the input points plus one point per gap longer than
@@ -225,93 +366,22 @@ fn interpolate_user_slice(
     config: &InterpolationConfig,
     rng: &mut Xoshiro256PlusPlus,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let n = lats.len();
-    if n == 0 {
-        return (Vec::new(), Vec::new(), Vec::new());
-    }
-    if n == 1 {
-        return (vec![lats[0]], vec![lngs[0]], vec![times[0]]);
-    }
-
-    let spline = if config.method == InterpolationMethod::CubicSpline {
-        fit_cubic_spline(times, lats, lngs)
-    } else {
-        None
-    };
-
-    let mut out_lats = Vec::with_capacity(n);
-    let mut out_lngs = Vec::with_capacity(n);
-    let mut out_times = Vec::with_capacity(n);
-    out_lats.push(lats[0]);
-    out_lngs.push(lngs[0]);
-    out_times.push(times[0]);
-
-    for i in 1..n {
-        let (lat0, lng0, t0) = (lats[i - 1], lngs[i - 1], times[i - 1]);
-        let (lat1, lng1, t1) = (lats[i], lngs[i], times[i]);
-        let dt = t1 - t0;
-
-        if dt > config.sampling_rate_s && dt > 0.0 {
-            let t_new = t0 + config.sampling_rate_s;
-            let frac = config.sampling_rate_s / dt;
-            let linear_point = (lat0 + (lat1 - lat0) * frac, lng0 + (lng1 - lng0) * frac);
-
-            let point = match config.method {
-                InterpolationMethod::Linear => linear_point,
-                InterpolationMethod::CubicSpline => spline
-                    .as_ref()
-                    .and_then(|s| cubic_spline_point(s, t0, t_new))
-                    .unwrap_or(linear_point),
-                InterpolationMethod::Kinematic => {
-                    if i >= 2 && times[i - 1] > times[i - 2] {
-                        let prev_dt = times[i - 1] - times[i - 2];
-                        let v0_lat = (lats[i - 1] - lats[i - 2]) / prev_dt;
-                        let v0_lng = (lngs[i - 1] - lngs[i - 2]) / prev_dt;
-                        let (b_lat, c_lat) = kinematic_solve(lat0, v0_lat, lat1, dt);
-                        let (b_lng, c_lng) = kinematic_solve(lng0, v0_lng, lng1, dt);
-                        let candidate = (
-                            kinematic_eval(lat0, v0_lat, b_lat, c_lat, config.sampling_rate_s),
-                            kinematic_eval(lng0, v0_lng, b_lng, c_lng, config.sampling_rate_s),
-                        );
-                        let implied_speed_kmh = haversine_km(lat0, lng0, candidate.0, candidate.1)
-                            / (config.sampling_rate_s / SECONDS_PER_HOUR);
-                        if implied_speed_kmh.is_finite()
-                            && implied_speed_kmh <= config.max_speed_kmh
-                        {
-                            candidate
-                        } else {
-                            linear_point
-                        }
-                    } else {
-                        linear_point
-                    }
-                }
-                InterpolationMethod::RandomWalk => {
-                    if config.step_std_km <= 0.0 {
-                        linear_point
-                    } else {
-                        let magnitude_km = config.step_std_km * standard_normal_sample(rng).abs();
-                        let bearing_deg = rng.gen_range(0.0_f64..360.0);
-                        let origin = Point::new(linear_point.1, linear_point.0);
-                        let destination =
-                            Haversine.destination(origin, bearing_deg, magnitude_km * 1000.0);
-                        (destination.y(), destination.x())
-                    }
-                }
-            };
-
-            out_lats.push(point.0);
-            out_lngs.push(point.1);
-            out_times.push(t_new);
-        }
-
-        out_lats.push(lat1);
-        out_lngs.push(lng1);
-        out_times.push(t1);
-    }
-
-    (out_lats, out_lngs, out_times)
+    let n = filled_len(times, 0..lats.len(), config.sampling_rate_s);
+    let mut out = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+    Track::new(lats, lngs, times, config).fill(
+        0..lats.len(),
+        config,
+        rng,
+        &mut out.0,
+        &mut out.1,
+        &mut out.2,
+    );
+    out
 }
+
+/// Rows of one user that one thread fills. A random walk draws its points in order, so it
+/// takes each user whole.
+const PIECE_LEN: usize = 1 << 16;
 
 /// Concatenates the per-user results and records which user each row came from.
 fn flatten_per_user(
@@ -358,7 +428,7 @@ pub fn interpolate_trajectory_indexed_impl(
                 &sorted_indices[user_range(ends, i)],
                 valid_rows,
             );
-            let mut rng = Xoshiro256PlusPlus::seed_from_u64(config.seed.wrapping_add(i as u64));
+            let mut rng = user_rng(config, i);
             interpolate_user_slice(&points.lats, &points.lngs, &points.times, config, &mut rng)
         })
         .collect();
@@ -380,20 +450,69 @@ pub fn interpolate_trajectory_presorted_impl(
     validate_coord_ends(latitudes, longitudes, ends)?;
     validate_times_len(latitudes, timestamps_s)?;
 
-    let per_user: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = (0..ends.len())
+    let tracks: Vec<Track> = (0..ends.len())
         .into_par_iter()
-        .map(|i| {
-            let rows = user_range(ends, i);
-            let mut rng = Xoshiro256PlusPlus::seed_from_u64(config.seed.wrapping_add(i as u64));
-            interpolate_user_slice(
+        .map(|user| {
+            let rows = user_range(ends, user);
+            Track::new(
                 &latitudes[rows.clone()],
                 &longitudes[rows.clone()],
                 &timestamps_s[rows],
                 config,
-                &mut rng,
             )
         })
         .collect();
 
-    Ok(flatten_per_user(per_user))
+    // `(user, rows of that user)`, in output order. Long users are cut into several pieces.
+    let pieces: Vec<(usize, Range<usize>)> = tracks
+        .iter()
+        .enumerate()
+        .flat_map(|(user, track)| {
+            let n = track.lats.len();
+            let step = if config.method == InterpolationMethod::RandomWalk {
+                n.max(1)
+            } else {
+                PIECE_LEN
+            };
+            (0..n)
+                .step_by(step)
+                .map(move |from| (user, from..n.min(from + step)))
+        })
+        .collect();
+    let lengths: Vec<usize> = pieces
+        .par_iter()
+        .map(|(user, rows)| filled_len(tracks[*user].times, rows.clone(), config.sampling_rate_s))
+        .collect();
+
+    let total = lengths.iter().sum();
+    let mut out_lats = vec![0.0; total];
+    let mut out_lngs = vec![0.0; total];
+    let mut out_times = vec![0.0; total];
+    let mut out_users = vec![0usize; total];
+    let mut rest_lats = &mut out_lats[..];
+    let mut rest_lngs = &mut out_lngs[..];
+    let mut rest_times = &mut out_times[..];
+    let mut rest_users = &mut out_users[..];
+    let outputs: Vec<_> = pieces
+        .into_iter()
+        .zip(lengths)
+        .map(|(piece, len)| {
+            (
+                piece,
+                take_front(&mut rest_lats, len),
+                take_front(&mut rest_lngs, len),
+                take_front(&mut rest_times, len),
+                take_front(&mut rest_users, len),
+            )
+        })
+        .collect();
+    outputs
+        .into_par_iter()
+        .for_each(|((user, rows), lats, lngs, times, users)| {
+            let mut rng = user_rng(config, user);
+            tracks[user].fill(rows, config, &mut rng, lats, lngs, times);
+            users.fill(user);
+        });
+
+    Ok((out_lats, out_lngs, out_times, out_users))
 }
