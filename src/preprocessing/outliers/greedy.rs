@@ -3,18 +3,19 @@
 
 use crate::constants::SECONDS_PER_HOUR;
 use crate::utils::haversine::haversine_km;
+use crate::utils::timestamp::Timestamp;
 
 /// Can point `j` follow point `i`? Only if time moves forward and the speed needed is at most
 /// `max_speed_kmh`.
-pub(crate) fn is_consistent_pair(
+pub(crate) fn is_consistent_pair<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     i: usize,
     j: usize,
     max_speed_kmh: f64,
 ) -> bool {
-    let dt = times[j] - times[i];
+    let dt = times[j].to_seconds() - times[i].to_seconds();
     if dt <= 0.0 {
         return false;
     }
@@ -24,10 +25,10 @@ pub(crate) fn is_consistent_pair(
 
 /// Keeps the first point and every point consistent with the point just before it (whether that
 /// one was kept or not).
-pub fn greedy_keep_mask(
+pub fn greedy_keep_mask<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     max_speed_kmh: f64,
 ) -> Vec<bool> {
     let n = lats.len();
@@ -52,10 +53,10 @@ pub fn greedy_keep_mask(
 ///    grow without bound on dense traces.
 ///
 /// Finally follow the predecessors back from the longest chain. O(n²) in the worst case.
-pub fn smart_greedy_keep_mask(
+pub fn smart_greedy_keep_mask<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     max_speed_kmh: f64,
 ) -> Vec<bool> {
     let n = lats.len();
@@ -145,7 +146,10 @@ mod tests {
 
     #[test]
     fn greedy_empty_and_single_point_inputs() {
-        assert_eq!(greedy_keep_mask(&[], &[], &[], 10.0), Vec::<bool>::new());
+        assert_eq!(
+            greedy_keep_mask::<f64>(&[], &[], &[], 10.0),
+            Vec::<bool>::new()
+        );
         assert_eq!(greedy_keep_mask(&[0.0], &[0.0], &[0.0], 10.0), vec![true]);
     }
 
@@ -164,7 +168,7 @@ mod tests {
     #[test]
     fn smart_greedy_empty_and_single_point_inputs() {
         assert_eq!(
-            smart_greedy_keep_mask(&[], &[], &[], 10.0),
+            smart_greedy_keep_mask::<f64>(&[], &[], &[], 10.0),
             Vec::<bool>::new()
         );
         assert_eq!(

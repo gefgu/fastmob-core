@@ -3,5 +3,6 @@
 pub(crate) mod grouping;
 pub mod haversine;
 pub mod helpers;
+pub mod timestamp;
 
 pub use self::helpers::*;

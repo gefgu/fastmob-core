@@ -2,6 +2,7 @@
 //!
 //! The kernel itself only sees one user's `(lats, lngs, times)` and fills that user's flags.
 
+use crate::utils::timestamp::Timestamp;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
@@ -16,19 +17,19 @@ use crate::utils::helpers::{
 /// # Panics
 ///
 /// If two ranges overlap, or a range is reversed or lies outside the rows.
-pub(super) fn keep_mask_for_ranges(
+pub(super) fn keep_mask_for_ranges<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     ranges: &[(usize, usize)],
-    flag_user: impl Fn(&[f64], &[f64], &[f64], &mut [bool]) + Sync,
+    flag_user: impl Fn(&[f64], &[f64], &[T], &mut [bool]) + Sync,
 ) -> Vec<bool> {
     let mut mask = vec![true; latitudes.len()];
     par_for_each_range_mut(&mut mask, ranges, |start, end, keep| {
         flag_user(
             &latitudes[start..end],
             &longitudes[start..end],
-            &timestamps_s[start..end],
+            &timestamps[start..end],
             keep,
         )
     });
@@ -45,19 +46,19 @@ pub(super) fn keep_mask_for_ranges(
 /// # Panics
 ///
 /// If an index is not a row of `latitudes`, or `valid_rows` does not have one entry per row.
-pub(super) fn keep_mask_for_indexed(
+pub(super) fn keep_mask_for_indexed<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     sorted_indices: &[usize],
     ends: &[usize],
     valid_rows: Option<&[bool]>,
-    flag_user: impl Fn(&[f64], &[f64], &[f64], &mut [bool]) + Sync,
+    flag_user: impl Fn(&[f64], &[f64], &[T], &mut [bool]) + Sync,
 ) -> Vec<bool> {
     let n = latitudes.len();
     debug_assert_unique_indices(n, sorted_indices);
     debug_assert_eq!(longitudes.len(), n);
-    debug_assert_eq!(timestamps_s.len(), n);
+    debug_assert_eq!(timestamps.len(), n);
     assert_mask_len(valid_rows, n);
 
     // Atomics let threads write to scattered rows without `unsafe`, even if the caller repeats
@@ -69,7 +70,7 @@ pub(super) fn keep_mask_for_indexed(
             Vec::<usize>::new(),
             Vec::<f64>::new(),
             Vec::<f64>::new(),
-            Vec::<f64>::new(),
+            Vec::<T>::new(),
             Vec::<bool>::new(),
         )
     };
@@ -88,12 +89,12 @@ pub(super) fn keep_mask_for_indexed(
             times.clear();
             for &idx in &sorted_indices[range] {
                 if is_valid_point(latitudes, longitudes, valid_rows, idx)
-                    && timestamps_s[idx].is_finite()
+                    && timestamps[idx].is_usable()
                 {
                     rows.push(idx);
                     lats.push(latitudes[idx]);
                     lngs.push(longitudes[idx]);
-                    times.push(timestamps_s[idx]);
+                    times.push(timestamps[idx]);
                 } else {
                     set_flag(idx, false);
                 }

@@ -7,6 +7,7 @@ pub mod greedy;
 pub mod hampel;
 pub mod zheng;
 
+use crate::utils::timestamp::Timestamp;
 use std::str::FromStr;
 
 use super::keep_mask::{keep_mask_for_indexed, keep_mask_for_ranges};
@@ -67,10 +68,10 @@ impl OutlierConfig {
 }
 
 /// Keep flags of one user's points.
-fn outlier_user_slice(
+fn outlier_user_slice<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     config: &OutlierConfig,
 ) -> Vec<bool> {
     match config.method {
@@ -92,17 +93,17 @@ fn outlier_user_slice(
 /// # Panics
 ///
 /// If two ranges overlap, or a range is reversed or lies outside the rows.
-pub fn outlier_trajectory_impl(
+pub fn outlier_trajectory_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     ranges: &[(usize, usize)],
     config: &OutlierConfig,
 ) -> Vec<bool> {
     keep_mask_for_ranges(
         latitudes,
         longitudes,
-        timestamps_s,
+        timestamps,
         ranges,
         |lats, lngs, times, keep| {
             keep.copy_from_slice(&outlier_user_slice(lats, lngs, times, config))
@@ -118,10 +119,10 @@ pub fn outlier_trajectory_impl(
 /// # Panics
 ///
 /// If an index is not a row of `latitudes`, or `valid_rows` does not have one entry per row.
-pub fn outlier_trajectory_indexed_impl(
+pub fn outlier_trajectory_indexed_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     sorted_indices: &[usize],
     ends: &[usize],
     valid_rows: Option<&[bool]>,
@@ -130,7 +131,7 @@ pub fn outlier_trajectory_indexed_impl(
     keep_mask_for_indexed(
         latitudes,
         longitudes,
-        timestamps_s,
+        timestamps,
         sorted_indices,
         ends,
         valid_rows,

@@ -4,6 +4,7 @@
 use crate::utils::haversine::{
     haversine_km, point_to_segment_distance_km, project_local_planar_km,
 };
+use crate::utils::timestamp::Timestamp;
 
 /// Keeps each point at least `min_distance_km` from the previous kept one, and the last point.
 pub fn min_distance_indices(lats: &[f64], lngs: &[f64], min_distance_km: f64) -> Vec<usize> {
@@ -30,7 +31,7 @@ pub fn min_distance_indices(lats: &[f64], lngs: &[f64], min_distance_km: f64) ->
 }
 
 /// Keeps each point at least `min_time_delta_s` after the previous kept one, and the last point.
-pub fn min_time_delta_indices(times: &[f64], min_time_delta_s: f64) -> Vec<usize> {
+pub fn min_time_delta_indices<T: Timestamp>(times: &[T], min_time_delta_s: f64) -> Vec<usize> {
     let n = times.len();
     if n == 0 {
         return Vec::new();
@@ -40,7 +41,7 @@ pub fn min_time_delta_indices(times: &[f64], min_time_delta_s: f64) -> Vec<usize
     let mut prev = 0usize;
 
     for i in 1..n {
-        let delta = times[i] - times[prev];
+        let delta = times[i].to_seconds() - times[prev].to_seconds();
         if delta >= min_time_delta_s {
             keep.push(i);
             prev = i;

@@ -10,10 +10,11 @@ type PredictabilityBatchResult = (Vec<f64>, Vec<f64>, Vec<usize>, Vec<usize>);
 /// Real entropy of each `(start, end)` slice of `location_ids`, in bits. With `normalized`,
 /// divided by `log2` of the slice length and clamped to `[0, 1]`.
 pub fn real_entropy_users(
-    location_ids: Vec<u32>,
+    location_ids: impl AsRef<[u32]>,
     ranges: Vec<(u64, u64)>,
     normalized: bool,
 ) -> Result<Vec<f64>, String> {
+    let location_ids = location_ids.as_ref();
     validate_ranges(location_ids.len(), &ranges)?;
 
     let entropies = ranges
@@ -283,9 +284,10 @@ fn solve_max_predictability_with_fano(real_entropy: f64, n_unique: usize) -> f64
 
 /// Real entropy and maximum predictability of each `(start, end)` slice of `location_ids`.
 pub fn trajectory_predictability_batch(
-    location_ids: Vec<u32>,
+    location_ids: impl AsRef<[u32]>,
     ranges: Vec<(u64, u64)>,
 ) -> Result<PredictabilityBatchResult, String> {
+    let location_ids = location_ids.as_ref();
     validate_ranges(location_ids.len(), &ranges)?;
 
     let rows: Vec<(f64, f64, usize, usize)> = ranges

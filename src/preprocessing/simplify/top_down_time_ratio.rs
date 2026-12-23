@@ -4,12 +4,13 @@
 //! segment were travelled at constant speed.
 
 use crate::utils::haversine::project_local_planar_km;
+use crate::utils::timestamp::Timestamp;
 
 /// Indices kept, with `epsilon_km` as the tolerance.
-pub fn top_down_time_ratio_indices(
+pub fn top_down_time_ratio_indices<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     epsilon_km: f64,
 ) -> Vec<usize> {
     let n = lats.len();
@@ -30,8 +31,8 @@ pub fn top_down_time_ratio_indices(
             continue;
         }
 
-        let t0 = times[start];
-        let t1 = times[end];
+        let t0 = times[start].to_seconds();
+        let t1 = times[end].to_seconds();
         let de = t1 - t0;
         let (x0, y0) = coords[start];
         let (x1, y1) = coords[end];
@@ -42,7 +43,7 @@ pub fn top_down_time_ratio_indices(
         let mut farthest_dist = -1.0f64;
 
         for idx in (start + 1)..end {
-            let di = times[idx] - t0;
+            let di = times[idx].to_seconds() - t0;
             let ratio = if de != 0.0 { di / de } else { 0.0 };
             let calc_x = x0 + dx * ratio;
             let calc_y = y0 + dy * ratio;

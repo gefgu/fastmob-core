@@ -7,6 +7,7 @@
 //! Smoothing replaces each row's position and never changes the row count. Rows that are null
 //! or non-finite are left out of the filter and come back as `NaN`.
 
+use crate::utils::timestamp::Timestamp;
 use std::str::FromStr;
 
 use rayon::prelude::*;
@@ -165,8 +166,8 @@ fn correct(f: Mat2, filtered: Vec2, gain: Mat2, next: Vec2) -> Vec2 {
 }
 
 /// Seconds from sample `i - 1` to sample `i`, never zero or negative.
-fn step_seconds(times_s: &[f64], i: usize) -> f64 {
-    (times_s[i] - times_s[i - 1]).max(1e-6)
+fn step_seconds<T: Timestamp>(times_s: &[T], i: usize) -> f64 {
+    (times_s[i].to_seconds() - times_s[i - 1].to_seconds()).max(1e-6)
 }
 
 /// Smooths both axes' positions (km) sampled at `times_s`, in place. Needs at least 2 samples.
@@ -177,7 +178,7 @@ fn step_seconds(times_s: &[f64], i: usize) -> f64 {
 ///
 /// The covariances depend on the times and the noise only, not on the positions, so both axes
 /// share them.
-fn kalman_smooth_2d(xs: &mut [f64], ys: &mut [f64], times_s: &[f64], q: f64, r: f64) {
+fn kalman_smooth_2d<T: Timestamp>(xs: &mut [f64], ys: &mut [f64], times_s: &[T], q: f64, r: f64) {
     let n = xs.len();
     debug_assert!(n == ys.len() && n == times_s.len());
 
@@ -228,10 +229,10 @@ fn kalman_smooth_2d(xs: &mut [f64], ys: &mut [f64], times_s: &[f64], q: f64, r: 
 
 /// Smooths one user's time-ordered points into `out_lats` and `out_lngs`, of the same length:
 /// project to a local plane, smooth it, project back.
-fn kalman_smooth_user_into(
+fn kalman_smooth_user_into<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times_s: &[f64],
+    times_s: &[T],
     config: &SmoothConfig,
     out_lats: &mut [f64],
     out_lngs: &mut [f64],
@@ -267,10 +268,10 @@ fn kalman_smooth_user_into(
 type SmoothResult = Result<(Vec<f64>, Vec<f64>), String>;
 
 /// Dispatches to the configured smoothing method.
-fn smooth_slice_into(
+fn smooth_slice_into<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     config: &SmoothConfig,
     out_lats: &mut [f64],
     out_lngs: &mut [f64],
@@ -283,10 +284,10 @@ fn smooth_slice_into(
 }
 
 /// [`smooth_slice_into`] with new output columns.
-fn smooth_slice(
+fn smooth_slice<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     config: &SmoothConfig,
 ) -> (Vec<f64>, Vec<f64>) {
     let mut out_lats = vec![0.0; lats.len()];
@@ -298,17 +299,17 @@ fn smooth_slice(
 /// Smooths every user's trajectory, reading rows through `sorted_indices` / `ends`.
 ///
 /// Returns `(lats, lngs)` in the original row order, with `NaN` for skipped rows.
-pub fn smooth_trajectory_indexed_impl(
+pub fn smooth_trajectory_indexed_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     sorted_indices: &[usize],
     ends: &[usize],
     valid_rows: Option<&[bool]>,
     config: &SmoothConfig,
 ) -> SmoothResult {
     validate_indexed_coord_ends(latitudes, longitudes, sorted_indices, ends)?;
-    validate_times_len(latitudes, timestamps_s)?;
+    validate_times_len(latitudes, timestamps)?;
     validate_mask(valid_rows, latitudes.len(), "coordinates")?;
 
     let n = latitudes.len();
@@ -318,7 +319,7 @@ pub fn smooth_trajectory_indexed_impl(
             let points = gather_valid_points(
                 latitudes,
                 longitudes,
-                timestamps_s,
+                timestamps,
                 &sorted_indices[user_range(ends, i)],
                 valid_rows,
             );
@@ -342,15 +343,15 @@ pub fn smooth_trajectory_indexed_impl(
 /// [`smooth_trajectory_indexed_impl`] for rows already grouped by user and sorted by time.
 ///
 /// No null handling: the columns must be clean.
-pub fn smooth_trajectory_presorted_impl(
+pub fn smooth_trajectory_presorted_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     ends: &[usize],
     config: &SmoothConfig,
 ) -> SmoothResult {
     validate_coord_ends(latitudes, longitudes, ends)?;
-    validate_times_len(latitudes, timestamps_s)?;
+    validate_times_len(latitudes, timestamps)?;
 
     // One slice of each output column per user, so that users write theirs side by side.
     let n_out = ends.last().copied().unwrap_or(0);
@@ -371,7 +372,7 @@ pub fn smooth_trajectory_presorted_impl(
             smooth_slice_into(
                 &latitudes[rows.clone()],
                 &longitudes[rows.clone()],
-                &timestamps_s[rows],
+                &timestamps[rows],
                 config,
                 user_lats,
                 user_lngs,
@@ -433,7 +434,7 @@ mod tests {
         assert_eq!(lats, vec![1.0]);
         assert_eq!(lngs, vec![2.0]);
 
-        let (lats, lngs) = smooth_slice(&[], &[], &[], &config);
+        let (lats, lngs) = smooth_slice::<f64>(&[], &[], &[], &config);
         assert!(lats.is_empty());
         assert!(lngs.is_empty());
     }

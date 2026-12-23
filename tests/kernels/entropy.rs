@@ -6,7 +6,7 @@ use crate::common::{close, close_all};
 
 fn entropy(sequence: &[u32], normalized: bool) -> f64 {
     let ranges = vec![(0, sequence.len() as u64)];
-    real_entropy_users(sequence.to_vec(), ranges, normalized).unwrap()[0]
+    real_entropy_users(sequence, ranges, normalized).unwrap()[0]
 }
 
 #[test]
@@ -92,8 +92,7 @@ fn predictability_solves_fanos_equation() {
     ];
     for sequence in sequences {
         let (s, p, unique, steps) =
-            trajectory_predictability_batch(sequence.to_vec(), vec![(0, sequence.len() as u64)])
-                .unwrap();
+            trajectory_predictability_batch(sequence, vec![(0, sequence.len() as u64)]).unwrap();
         let mut ids = sequence.to_vec();
         ids.sort_unstable();
         ids.dedup();

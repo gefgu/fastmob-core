@@ -95,13 +95,13 @@ pub fn distance_geometry_signature(
 }
 
 /// [`distance_geometry_signature`] for many `(lats, lngs)` trajectories in parallel.
-pub fn batch_distance_geometry_signatures(
-    trajectories: &[(Vec<f64>, Vec<f64>)],
+pub fn batch_distance_geometry_signatures<C: AsRef<[f64]> + Sync>(
+    trajectories: &[(C, C)],
     depth: usize,
 ) -> Result<Vec<Vec<f64>>, String> {
     trajectories
         .par_iter()
-        .map(|(lats, lngs)| distance_geometry_signature(lats, lngs, depth))
+        .map(|(lats, lngs)| distance_geometry_signature(lats.as_ref(), lngs.as_ref(), depth))
         .collect()
 }
 

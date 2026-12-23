@@ -34,7 +34,7 @@ fn mean_square_displacement_averages_each_users_displacement_after_the_delay() {
     close(msd(100.0, Some(&mask)), 36.0 * KM_PER_DEGREE.powi(2));
     assert_eq!(msd(100.0, Some(&[false; 8])), 0.0);
     assert!(
-        mean_square_displacement_indexed_impl(&lats, &lngs, &[], &indices, &[8], 1.0, None)
+        mean_square_displacement_indexed_impl::<f64>(&lats, &lngs, &[], &indices, &[8], 1.0, None)
             .is_err()
     );
     close(

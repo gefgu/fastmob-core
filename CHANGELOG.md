@@ -90,6 +90,14 @@ Other results:
 
 ### Performance
 
+- The kernels that take times (waiting times, k-radius of gyration, mean square displacement,
+  interpolation, position queries, smoothing, simplification, the speed and outlier filters and
+  stay locations) are generic over `Timestamp`, so an `i64` millisecond column is read where it
+  is. `f64` seconds work as before. `Timestamp` moved to `utils::timestamp` and is still exported
+  from `preprocessing::segment`.
+- `diversity_users`, `real_entropy_users`, `trajectory_predictability_batch`,
+  `visitation_distances_km`, `batch_distance_geometry_signatures` and `cluster_shape_signatures`
+  accept borrowed columns as well as owned ones.
 - New `measures::fitting::distance_distribution`: the maximum-likelihood search for distance
   distributions, with a vectorised logarithm (`fearless_simd`) and individual values summed on
   several threads.

@@ -5,6 +5,7 @@
 //! `t[i-1] + sampling_rate_s`. Long gaps are not filled step by step. The original points are
 //! always kept unchanged, so each user's output is still in time order but may be longer.
 
+use crate::utils::timestamp::Timestamp;
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rayon::prelude::*;
@@ -85,13 +86,18 @@ type InterpolationResult = Result<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<usize>), St
 // ---- Natural cubic spline (second-derivative-zero boundary conditions). ----
 
 /// Drops points whose time does not increase: a cubic spline needs distinct x-nodes.
-fn dedupe_by_time(times: &[f64], lats: &[f64], lngs: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+fn dedupe_by_time<T: Timestamp>(
+    times: &[T],
+    lats: &[f64],
+    lngs: &[f64],
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let mut ts = Vec::with_capacity(times.len());
     let mut la = Vec::with_capacity(times.len());
     let mut lo = Vec::with_capacity(times.len());
     for i in 0..times.len() {
-        if i == 0 || times[i] > *ts.last().unwrap() {
-            ts.push(times[i]);
+        let time = times[i].to_seconds();
+        if i == 0 || time > *ts.last().unwrap() {
+            ts.push(time);
             la.push(lats[i]);
             lo.push(lngs[i]);
         }
@@ -187,7 +193,11 @@ fn standard_normal_sample(rng: &mut Xoshiro256PlusPlus) -> f64 {
 type CubicSplineFit = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
 
 /// Fits latitude and longitude splines over time; `None` with fewer than 4 distinct times.
-fn fit_cubic_spline(times: &[f64], lats: &[f64], lngs: &[f64]) -> Option<CubicSplineFit> {
+fn fit_cubic_spline<T: Timestamp>(
+    times: &[T],
+    lats: &[f64],
+    lngs: &[f64],
+) -> Option<CubicSplineFit> {
     let (dt_times, dt_lats, dt_lngs) = dedupe_by_time(times, lats, lngs);
     if dt_times.len() <= 3 {
         return None;
@@ -216,13 +226,13 @@ fn cubic_spline_point(spline: &CubicSplineFit, t0: f64, t_new: f64) -> Option<(f
 }
 
 /// Is the gap before row `i` long enough to get a point?
-fn has_gap_before(times: &[f64], i: usize, sampling_rate_s: f64) -> bool {
-    let dt = times[i] - times[i - 1];
+fn has_gap_before<T: Timestamp>(times: &[T], i: usize, sampling_rate_s: f64) -> bool {
+    let dt = times[i].to_seconds() - times[i - 1].to_seconds();
     dt > sampling_rate_s && dt > 0.0
 }
 
 /// Rows that `rows` of a user become: one each, plus the point added before each long gap.
-fn filled_len(times: &[f64], rows: Range<usize>, sampling_rate_s: f64) -> usize {
+fn filled_len<T: Timestamp>(times: &[T], rows: Range<usize>, sampling_rate_s: f64) -> usize {
     let added = (rows.start.max(1)..rows.end)
         .filter(|&i| has_gap_before(times, i, sampling_rate_s))
         .count();
@@ -230,20 +240,15 @@ fn filled_len(times: &[f64], rows: Range<usize>, sampling_rate_s: f64) -> usize 
 }
 
 /// One user's points in time order, with the spline through them when the method needs one.
-struct Track<'a> {
+struct Track<'a, T> {
     lats: &'a [f64],
     lngs: &'a [f64],
-    times: &'a [f64],
+    times: &'a [T],
     spline: Option<CubicSplineFit>,
 }
 
-impl<'a> Track<'a> {
-    fn new(
-        lats: &'a [f64],
-        lngs: &'a [f64],
-        times: &'a [f64],
-        config: &InterpolationConfig,
-    ) -> Self {
+impl<'a, T: Timestamp> Track<'a, T> {
+    fn new(lats: &'a [f64], lngs: &'a [f64], times: &'a [T], config: &InterpolationConfig) -> Self {
         let spline = if config.method == InterpolationMethod::CubicSpline && lats.len() > 1 {
             fit_cubic_spline(times, lats, lngs)
         } else {
@@ -266,8 +271,8 @@ impl<'a> Track<'a> {
         rng: &mut Xoshiro256PlusPlus,
     ) -> (f64, f64) {
         let (lats, lngs, times) = (self.lats, self.lngs, self.times);
-        let (lat0, lng0, t0) = (lats[i - 1], lngs[i - 1], times[i - 1]);
-        let (lat1, lng1, t1) = (lats[i], lngs[i], times[i]);
+        let (lat0, lng0, t0) = (lats[i - 1], lngs[i - 1], times[i - 1].to_seconds());
+        let (lat1, lng1, t1) = (lats[i], lngs[i], times[i].to_seconds());
         let dt = t1 - t0;
         let t_new = t0 + config.sampling_rate_s;
         let frac = config.sampling_rate_s / dt;
@@ -281,8 +286,8 @@ impl<'a> Track<'a> {
                 .and_then(|s| cubic_spline_point(s, t0, t_new))
                 .unwrap_or(linear_point),
             InterpolationMethod::Kinematic => {
-                if i >= 2 && times[i - 1] > times[i - 2] {
-                    let prev_dt = times[i - 1] - times[i - 2];
+                if i >= 2 && t0 > times[i - 2].to_seconds() {
+                    let prev_dt = t0 - times[i - 2].to_seconds();
                     let v0_lat = (lats[i - 1] - lats[i - 2]) / prev_dt;
                     let v0_lng = (lngs[i - 1] - lngs[i - 2]) / prev_dt;
                     let (b_lat, c_lat) = kinematic_solve(lat0, v0_lat, lat1, dt);
@@ -332,12 +337,12 @@ impl<'a> Track<'a> {
         for i in rows {
             if i > 0 && has_gap_before(self.times, i, config.sampling_rate_s) {
                 (out_lats[at], out_lngs[at]) = self.point_in_gap(i, config, rng);
-                out_times[at] = self.times[i - 1] + config.sampling_rate_s;
+                out_times[at] = self.times[i - 1].to_seconds() + config.sampling_rate_s;
                 at += 1;
             }
             out_lats[at] = self.lats[i];
             out_lngs[at] = self.lngs[i];
-            out_times[at] = self.times[i];
+            out_times[at] = self.times[i].to_seconds();
             at += 1;
         }
     }
@@ -405,17 +410,17 @@ fn flatten_per_user(
 /// Gap filling for every user, reading rows through `sorted_indices` / `ends`.
 ///
 /// Null and non-finite rows are dropped before gaps are detected.
-pub fn interpolate_trajectory_indexed_impl(
+pub fn interpolate_trajectory_indexed_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     sorted_indices: &[usize],
     ends: &[usize],
     valid_rows: Option<&[bool]>,
     config: &InterpolationConfig,
 ) -> InterpolationResult {
     validate_indexed_coord_ends(latitudes, longitudes, sorted_indices, ends)?;
-    validate_times_len(latitudes, timestamps_s)?;
+    validate_times_len(latitudes, timestamps)?;
     validate_mask(valid_rows, latitudes.len(), "coordinates")?;
 
     let per_user: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = (0..ends.len())
@@ -424,7 +429,7 @@ pub fn interpolate_trajectory_indexed_impl(
             let points = gather_valid_points(
                 latitudes,
                 longitudes,
-                timestamps_s,
+                timestamps,
                 &sorted_indices[user_range(ends, i)],
                 valid_rows,
             );
@@ -440,24 +445,24 @@ pub fn interpolate_trajectory_indexed_impl(
 /// time.
 ///
 /// No null handling: the columns must be clean.
-pub fn interpolate_trajectory_presorted_impl(
+pub fn interpolate_trajectory_presorted_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     ends: &[usize],
     config: &InterpolationConfig,
 ) -> InterpolationResult {
     validate_coord_ends(latitudes, longitudes, ends)?;
-    validate_times_len(latitudes, timestamps_s)?;
+    validate_times_len(latitudes, timestamps)?;
 
-    let tracks: Vec<Track> = (0..ends.len())
+    let tracks: Vec<Track<T>> = (0..ends.len())
         .into_par_iter()
         .map(|user| {
             let rows = user_range(ends, user);
             Track::new(
                 &latitudes[rows.clone()],
                 &longitudes[rows.clone()],
-                &timestamps_s[rows],
+                &timestamps[rows],
                 config,
             )
         })

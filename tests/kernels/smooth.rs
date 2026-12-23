@@ -108,7 +108,7 @@ fn single_points_are_unchanged_and_names_are_checked() {
     assert_eq!(out.unwrap(), (vec![1.0], vec![2.0]));
     assert_eq!("kalman_cv".parse(), Ok(SmoothMethod::KalmanCv));
     assert!("kalman".parse::<SmoothMethod>().is_err());
-    assert!(smooth_trajectory_presorted_impl(&[1.0], &[2.0], &[], &[1], &config()).is_err());
+    assert!(smooth_trajectory_presorted_impl::<f64>(&[1.0], &[2.0], &[], &[1], &config()).is_err());
 }
 
 #[test]

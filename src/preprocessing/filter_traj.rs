@@ -3,6 +3,7 @@
 use super::keep_mask::{keep_mask_for_indexed, keep_mask_for_ranges};
 use crate::constants::SECONDS_PER_HOUR;
 use crate::utils::haversine::haversine_km;
+use crate::utils::timestamp::Timestamp;
 
 /// Parameters of the filter.
 #[derive(Clone, Copy)]
@@ -44,10 +45,10 @@ impl FilterConfig {
 /// 2. If `include_loops`, loop removal: when a trajectory jumps out and comes back within
 ///    `max_loop` points (to less than `ratio_max` of the farthest distance) faster than
 ///    `speed_kmh`, drop the farthest point.
-fn filter_user_slice_into(
+fn filter_user_slice_into<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     config: &FilterConfig,
     keep: &mut [bool],
 ) {
@@ -72,7 +73,7 @@ fn filter_user_slice_into(
             break;
         }
 
-        let dt = times[j] - times[i];
+        let dt = times[j].to_seconds() - times[i].to_seconds();
         let dist = haversine_km(lats[i], lngs[i], lats[j], lngs[j]);
 
         let should_remove = if dt == 0.0 {
@@ -113,7 +114,7 @@ fn filter_user_slice_into(
         dr_dt.extend((1..=ahead).map(|j| {
             let orig_j = kept_idx[ci + j];
             let dist = haversine_km(lats[orig_i], lngs[orig_i], lats[orig_j], lngs[orig_j]);
-            let dt = times[orig_j] - times[orig_i];
+            let dt = times[orig_j].to_seconds() - times[orig_i].to_seconds();
             (dist, dt)
         }));
 
@@ -162,17 +163,17 @@ fn filter_user_slice_into(
 /// # Panics
 ///
 /// If two ranges overlap, or a range is reversed or lies outside the rows.
-pub fn filter_trajectory_impl(
+pub fn filter_trajectory_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     ranges: &[(usize, usize)],
     config: &FilterConfig,
 ) -> Vec<bool> {
     keep_mask_for_ranges(
         latitudes,
         longitudes,
-        timestamps_s,
+        timestamps,
         ranges,
         |lats, lngs, times, keep| filter_user_slice_into(lats, lngs, times, config, keep),
     )
@@ -186,10 +187,10 @@ pub fn filter_trajectory_impl(
 /// # Panics
 ///
 /// If an index is not a row of `latitudes`, or `valid_rows` does not have one entry per row.
-pub fn filter_trajectory_indexed_impl(
+pub fn filter_trajectory_indexed_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     sorted_indices: &[usize],
     ends: &[usize],
     valid_rows: Option<&[bool]>,
@@ -198,7 +199,7 @@ pub fn filter_trajectory_indexed_impl(
     keep_mask_for_indexed(
         latitudes,
         longitudes,
-        timestamps_s,
+        timestamps,
         sorted_indices,
         ends,
         valid_rows,

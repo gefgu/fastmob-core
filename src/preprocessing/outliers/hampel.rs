@@ -1,16 +1,17 @@
 //! Hampel filter on the speed series, matching the `hampel` PyPI package as PTRAIL uses it.
 
 use crate::utils::haversine::{haversine_km, speed_kmh};
+use crate::utils::timestamp::Timestamp;
 
 /// Scales the median absolute deviation to a standard deviation, for normal data.
 const MAD_TO_STD: f64 = 1.4826;
 
 /// Speed in km/h at which each point was reached; 0 for the first point and when no time passed.
-fn consecutive_point_speeds_kmh(lats: &[f64], lngs: &[f64], times: &[f64]) -> Vec<f64> {
+fn consecutive_point_speeds_kmh<T: Timestamp>(lats: &[f64], lngs: &[f64], times: &[T]) -> Vec<f64> {
     let n = lats.len();
     let mut speeds = vec![0.0f64; n];
     for i in 1..n {
-        let dt = times[i] - times[i - 1];
+        let dt = times[i].to_seconds() - times[i - 1].to_seconds();
         let dist = haversine_km(lats[i - 1], lngs[i - 1], lats[i], lngs[i]);
         speeds[i] = speed_kmh(dist, dt);
     }
@@ -27,10 +28,10 @@ fn window_median(window: &mut [f64]) -> f64 {
 /// from the median speed of the window of `window_size` points centred on it.
 ///
 /// Points too close to either end for a full window are kept.
-pub fn hampel_keep_mask(
+pub fn hampel_keep_mask<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     window_size: usize,
     n_sigma: f64,
 ) -> Vec<bool> {

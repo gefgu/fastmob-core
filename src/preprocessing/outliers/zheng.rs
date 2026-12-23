@@ -4,13 +4,14 @@
 //! since its documentation says adjacent points. This compares adjacent points.
 
 use super::greedy::is_consistent_pair;
+use crate::utils::timestamp::Timestamp;
 
 /// Splits the points into runs whose adjacent pairs are all consistent, and keeps the runs longer
 /// than `min_seg_size`. A trajectory of fewer than two points is kept as is.
-pub fn zheng_keep_mask(
+pub fn zheng_keep_mask<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     max_speed_kmh: f64,
     min_seg_size: usize,
 ) -> Vec<bool> {
@@ -79,7 +80,10 @@ mod tests {
 
     #[test]
     fn trivial_sequences_always_kept() {
-        assert_eq!(zheng_keep_mask(&[], &[], &[], 10.0, 1), Vec::<bool>::new());
+        assert_eq!(
+            zheng_keep_mask::<f64>(&[], &[], &[], 10.0, 1),
+            Vec::<bool>::new()
+        );
         assert_eq!(zheng_keep_mask(&[0.0], &[0.0], &[0.0], 10.0, 1), vec![true]);
     }
 }

@@ -14,6 +14,7 @@ mod helpers;
 mod hierarchy;
 mod individual;
 mod interpolate;
+mod millisecond_times;
 mod motifs;
 mod next_location;
 mod privacy;

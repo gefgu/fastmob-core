@@ -1,6 +1,7 @@
 //! Stay (stop) detection with the sliding-window algorithm of Li et al. (2008), as in
 //! trackintel.
 
+use crate::utils::timestamp::Timestamp;
 use rayon::prelude::*;
 
 use crate::utils::haversine::{haversine_km, speed_kmh};
@@ -36,10 +37,15 @@ pub fn sub_cmp_std(a: &[f64], b: &[f64], c: f64) -> Vec<bool> {
 /// Drops rows identical to the row before them, as trackintel's `exclude_duplicate_pfs` does.
 ///
 /// The three flat comparisons vectorize; fusing them into one loop measured slower.
-fn dedup_consecutive(lats: &[f64], lngs: &[f64], times: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+fn dedup_consecutive<T: Timestamp>(
+    lats: &[f64],
+    lngs: &[f64],
+    times: &[T],
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let n = lats.len();
     if n <= 1 {
-        return (lats.to_vec(), lngs.to_vec(), times.to_vec());
+        let seconds = times.iter().map(|time| time.to_seconds()).collect();
+        return (lats.to_vec(), lngs.to_vec(), seconds);
     }
 
     let eq_prev = |values: &[f64]| -> Vec<bool> {
@@ -51,20 +57,24 @@ fn dedup_consecutive(lats: &[f64], lngs: &[f64], times: &[f64]) -> (Vec<f64>, Ve
     };
     let lat_dup = eq_prev(lats);
     let lng_dup = eq_prev(lngs);
-    let time_dup = eq_prev(times);
+    let time_dup: Vec<bool> = times[1..]
+        .iter()
+        .zip(&times[..n - 1])
+        .map(|(a, b)| a.to_seconds() == b.to_seconds())
+        .collect();
 
     let mut out_lat = Vec::with_capacity(n);
     let mut out_lng = Vec::with_capacity(n);
     let mut out_t = Vec::with_capacity(n);
     out_lat.push(lats[0]);
     out_lng.push(lngs[0]);
-    out_t.push(times[0]);
+    out_t.push(times[0].to_seconds());
 
     for i in 0..n - 1 {
         if !(lat_dup[i] && lng_dup[i] && time_dup[i]) {
             out_lat.push(lats[i + 1]);
             out_lng.push(lngs[i + 1]);
-            out_t.push(times[i + 1]);
+            out_t.push(times[i + 1].to_seconds());
         }
     }
 
@@ -185,10 +195,10 @@ fn detect_stops_for_user_core(
 /// De-duplicates one user's time-ordered rows and detects their stops; see
 /// [`detect_stay_locations_batch_impl`] for the parameters.
 #[allow(clippy::too_many_arguments)]
-pub fn detect_stops_for_user(
+pub fn detect_stops_for_user<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     stop_radius_km: f64,
     minutes_for_a_stop: f64,
     no_data_for_minutes: f64,
@@ -210,10 +220,10 @@ pub fn detect_stops_for_user(
 
 /// [`detect_stops_for_user`] through `user_indices`, skipping invalid rows.
 #[allow(clippy::too_many_arguments)]
-fn detect_stops_for_user_indexed(
+fn detect_stops_for_user_indexed<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     user_indices: &[usize],
     valid_rows: Option<&[bool]>,
     stop_radius_km: f64,
@@ -224,10 +234,10 @@ fn detect_stops_for_user_indexed(
 ) -> Vec<Stop> {
     let mut lats_u: Vec<f64> = Vec::with_capacity(user_indices.len());
     let mut lngs_u: Vec<f64> = Vec::with_capacity(user_indices.len());
-    let mut times_u: Vec<f64> = Vec::with_capacity(user_indices.len());
+    let mut times_u: Vec<T> = Vec::with_capacity(user_indices.len());
 
     for &idx in user_indices {
-        if is_valid_point(lats, lngs, valid_rows, idx) && times[idx].is_finite() {
+        if is_valid_point(lats, lngs, valid_rows, idx) && times[idx].is_usable() {
             lats_u.push(lats[idx]);
             lngs_u.push(lngs[idx]);
             times_u.push(times[idx]);
@@ -255,10 +265,10 @@ fn detect_stops_for_user_indexed(
 /// which its last points are trimmed (infinite: no trimming). `include_last` keeps a stop still
 /// open at the end of the data.
 #[allow(clippy::too_many_arguments)]
-pub fn detect_stay_locations_batch_impl(
+pub fn detect_stay_locations_batch_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     ranges: &[(usize, usize)],
     stop_radius_km: f64,
     minutes_for_a_stop: f64,
@@ -272,7 +282,7 @@ pub fn detect_stay_locations_batch_impl(
             detect_stops_for_user(
                 &latitudes[start..end],
                 &longitudes[start..end],
-                &timestamps_s[start..end],
+                &timestamps[start..end],
                 stop_radius_km,
                 minutes_for_a_stop,
                 no_data_for_minutes,
@@ -287,10 +297,10 @@ pub fn detect_stay_locations_batch_impl(
 
 /// [`detect_stay_locations_batch_impl`] for indexed input, skipping invalid rows.
 #[allow(clippy::too_many_arguments)]
-pub fn detect_stay_locations_batch_indexed_impl(
+pub fn detect_stay_locations_batch_indexed_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     sorted_indices: &[usize],
     ends: &[usize],
     valid_rows: Option<&[bool]>,
@@ -307,7 +317,7 @@ pub fn detect_stay_locations_batch_indexed_impl(
             detect_stops_for_user_indexed(
                 latitudes,
                 longitudes,
-                timestamps_s,
+                timestamps,
                 &sorted_indices[user_range(ends, i)],
                 valid_rows,
                 stop_radius_km,

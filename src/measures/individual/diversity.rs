@@ -93,9 +93,10 @@ fn suffix_array_diversity(sequence: &[u32]) -> f64 {
 
 /// Diversity of each `(start, end)` slice of `location_ids`.
 pub fn diversity_users(
-    location_ids: Vec<u32>,
+    location_ids: impl AsRef<[u32]>,
     ranges: Vec<(usize, usize)>,
 ) -> Result<Vec<f64>, String> {
+    let location_ids = location_ids.as_ref();
     validate_ranges(location_ids.len(), &ranges)?;
 
     let diversities = ranges

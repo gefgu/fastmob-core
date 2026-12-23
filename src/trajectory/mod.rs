@@ -12,6 +12,7 @@ pub mod shape_signature;
 pub mod smooth;
 
 use crate::utils::helpers::is_valid_point;
+use crate::utils::timestamp::Timestamp;
 
 /// One user's usable points, copied out of the input columns in chronological order.
 pub(crate) struct UserPoints {
@@ -24,10 +25,10 @@ pub(crate) struct UserPoints {
 
 /// Copies the rows listed in `user_rows`, skipping null rows and rows with a non-finite
 /// latitude, longitude or timestamp.
-pub(crate) fn gather_valid_points(
+pub(crate) fn gather_valid_points<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     user_rows: &[usize],
     valid_rows: Option<&[bool]>,
 ) -> UserPoints {
@@ -39,19 +40,22 @@ pub(crate) fn gather_valid_points(
         times: Vec::with_capacity(n),
     };
     for &row in user_rows {
-        if is_valid_point(latitudes, longitudes, valid_rows, row) && timestamps_s[row].is_finite() {
+        if is_valid_point(latitudes, longitudes, valid_rows, row) && timestamps[row].is_usable() {
             points.rows.push(row);
             points.lats.push(latitudes[row]);
             points.lngs.push(longitudes[row]);
-            points.times.push(timestamps_s[row]);
+            points.times.push(timestamps[row].to_seconds());
         }
     }
     points
 }
 
 /// Checks that the timestamp column is as long as the coordinate columns.
-pub(crate) fn validate_times_len(latitudes: &[f64], timestamps_s: &[f64]) -> Result<(), String> {
-    if timestamps_s.len() != latitudes.len() {
+pub(crate) fn validate_times_len<T: Timestamp>(
+    latitudes: &[f64],
+    timestamps: &[T],
+) -> Result<(), String> {
+    if timestamps.len() != latitudes.len() {
         return Err(
             "latitudes, longitudes, and timestamps_s must have the same length".to_string(),
         );

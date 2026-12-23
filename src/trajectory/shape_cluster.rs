@@ -15,8 +15,8 @@ use ndarray015::Array2;
 /// a dense point.
 ///
 /// The values are converted to `f32` for the clustering.
-pub fn cluster_shape_signatures(
-    signatures: &[Vec<f64>],
+pub fn cluster_shape_signatures<S: AsRef<[f64]>>(
+    signatures: &[S],
     epsilon: f64,
     min_cluster_size: usize,
 ) -> Result<Vec<i64>, String> {
@@ -31,9 +31,10 @@ pub fn cluster_shape_signatures(
         return Err("epsilon must be > 0".to_string());
     }
 
-    let dim = signatures[0].len();
+    let dim = signatures[0].as_ref().len();
     let mut flat = Vec::with_capacity(n * dim);
     for sig in signatures {
+        let sig = sig.as_ref();
         if sig.len() != dim {
             return Err("all signatures must have the same length".to_string());
         }
