@@ -37,6 +37,43 @@ fn repetition_lowers_the_entropy() {
     close(entropy(&renamed, false), value);
 }
 
+/// `n log2(n) / sum(L)` straight from the definition: `L` at position `i` is the length of the
+/// shortest stretch starting at `i` that does not occur within `sequence[..i]`, or one more than
+/// what is left when every stretch does.
+fn by_definition(sequence: &[u32]) -> f64 {
+    let n = sequence.len();
+    let total: usize = (0..n)
+        .map(|i| {
+            let occurred = |length: usize| {
+                sequence[..i]
+                    .windows(length)
+                    .any(|window| window == &sequence[i..i + length])
+            };
+            1 + (1..=n - i).take_while(|&length| occurred(length)).count()
+        })
+        .sum();
+    n as f64 * (n as f64).log2() / total as f64
+}
+
+#[test]
+fn the_estimate_follows_its_definition() {
+    close(entropy(&[0, 0, 0, 0], false), 1.0);
+    close(entropy(&[0, 0, 0, 1], false), 4.0 * 2.0 / 6.0);
+    close(
+        entropy(&[0, 1, 0, 1, 0, 1], false),
+        6.0 * 6f64.log2() / 13.0,
+    );
+    // Short sequences and long ones take different paths through the kernel.
+    for n in [2u32, 9, 32, 33, 34, 200] {
+        for places in [1u32, 2, 3, 11] {
+            let sequence: Vec<u32> = (0..n)
+                .map(|i| (i * i * 7 + i * 3 + i / 5) % places)
+                .collect();
+            close(entropy(&sequence, false), by_definition(&sequence));
+        }
+    }
+}
+
 #[test]
 fn users_are_independent_and_ranges_are_checked() {
     let ids = vec![1, 2, 3, 4, 9, 9];
@@ -82,9 +119,10 @@ fn predictability_limits() {
 
 #[test]
 fn a_long_constant_sequence_matches_the_closed_form() {
-    // Position b of a constant sequence repeats the b symbols before it; the last one counts as 1.
+    // Position i of a constant sequence repeats min(i, n - i) symbols: at most the i before it,
+    // and no more than are left. These add up to n²/4.
     let n = 5_000_usize;
-    let lambdas = n + (n - 2) * (n - 1) / 2;
+    let lambdas = n + n * n / 4;
     let expected = (n as f64 / lambdas as f64) * (n as f64).log2();
     assert_eq!(entropy(&vec![3; n], false), expected);
 }

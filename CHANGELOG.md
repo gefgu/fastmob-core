@@ -25,6 +25,14 @@ Input checks:
 - `h3_connected_components` words the mask-length error like the other functions.
 - The `k_radius_of_gyration*` functions return an error for `k == 0` instead of a radius of 0.
 
+Entropy:
+
+- Real entropy, and the predictability derived from it, now follow the Kontoyiannis estimator: a
+  repeat has to occur entirely before the position it is counted at, and the last symbol is read.
+  Before, `[0, 0, 0, 0]` and `[0, 0, 0, 1]` both gave 1.14; they give 1.00 and 1.33. Most values
+  rise by a few percent. scikit-mobility differs where the stretch at a position reaches the end
+  of the data: it always treats it as a repeat.
+
 Home detection:
 
 - With `start_night < end_night` the night window now covers only those hours: 1 to 5 means

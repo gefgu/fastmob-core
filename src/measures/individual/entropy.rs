@@ -45,7 +45,8 @@ fn validate_ranges(n_tokens: usize, ranges: &[(u64, u64)]) -> Result<(), String>
 }
 
 /// Lempel-Ziv (Kontoyiannis) estimate of the entropy rate: `n log2(n) / sum(L)`, where `L` at a
-/// position is one more than the longest run ending there that also ended earlier.
+/// position is the length of the shortest stretch starting there that does not occur earlier,
+/// entirely before the position. When every stretch does, `L` is one more than what is left.
 fn kontoyiannis_entropy(sequence: &[u32]) -> f64 {
     let n = sequence.len();
     if n <= 1 {
@@ -65,29 +66,24 @@ fn kontoyiannis_entropy(sequence: &[u32]) -> f64 {
 /// read once into a suffix automaton.
 const PAIRWISE_MAX_LEN: usize = 32;
 
-/// `sum(L)` of `kontoyiannis_entropy` from every pair of positions, in O(n²). The last position
-/// counts as 1.
+/// `sum(L)` of `kontoyiannis_entropy` from every pair of positions.
 fn lambda_sum_pairwise(sequence: &[u32]) -> usize {
-    let n = sequence.len();
-    let mut col_max = vec![1_usize; n];
-    let mut prev_row = vec![1_usize; n];
-    let mut curr_row = vec![1_usize; n];
-
-    for i in 1..n {
-        for j in (i + 1)..n {
-            if sequence[i - 1] == sequence[j - 1] {
-                curr_row[j] = prev_row[j - 1] + 1;
-            } else {
-                curr_row[j] = 1;
-            }
-            if curr_row[j] > col_max[j] {
-                col_max[j] = curr_row[j];
-            }
-        }
-        std::mem::swap(&mut prev_row, &mut curr_row);
-    }
-
-    col_max.iter().sum()
+    (0..sequence.len())
+        .map(|i| {
+            let longest = (0..i)
+                .map(|from| {
+                    // `sequence[from..i]` ends the earlier copy before position `i`.
+                    sequence[from..i]
+                        .iter()
+                        .zip(&sequence[i..])
+                        .take_while(|(earlier, here)| earlier == here)
+                        .count()
+                })
+                .max()
+                .unwrap_or(0);
+            longest + 1
+        })
+        .sum()
 }
 
 /// No state, or no edge, of a `SuffixAutomaton`.
@@ -148,9 +144,25 @@ impl SuffixAutomaton {
         self.targets.insert(Self::key(state, symbol), target);
     }
 
-    /// Appends `symbol` and returns the length of the longest suffix of the new sequence that
-    /// also ends earlier in it.
-    fn push(&mut self, symbol: u32) -> usize {
+    /// The state reached from `state` by `symbol`, if the longer substring occurs.
+    fn next(&self, state: u32, symbol: u32) -> Option<u32> {
+        self.targets.get(&Self::key(state, symbol)).copied()
+    }
+
+    /// The state of the last `length` symbols of a substring that is in `state`.
+    fn shortened(&self, mut state: u32, length: usize) -> u32 {
+        while state != 0 {
+            let link = self.states[state as usize].link;
+            if (self.states[link as usize].len as usize) < length {
+                break;
+            }
+            state = link;
+        }
+        state
+    }
+
+    /// Appends `symbol` to the sequence.
+    fn push(&mut self, symbol: u32) {
         let current = self.push_state(self.states[self.last as usize].len + 1, 0);
         let mut state = self.last;
         self.last = current;
@@ -165,7 +177,7 @@ impl SuffixAutomaton {
             state = self.states[state as usize].link;
         }
         let Some(next) = next else {
-            return 0;
+            return;
         };
 
         let len = self.states[state as usize].len + 1;
@@ -192,7 +204,6 @@ impl SuffixAutomaton {
             clone
         };
         self.states[current as usize].link = link;
-        self.states[link as usize].len as usize
     }
 }
 
@@ -200,11 +211,25 @@ impl SuffixAutomaton {
 fn lambda_sum_automaton(sequence: &[u32]) -> usize {
     let n = sequence.len();
     let mut automaton = SuffixAutomaton::with_capacity(n);
-    let repeated: usize = sequence[..n - 1]
-        .iter()
-        .map(|&symbol| automaton.push(symbol))
-        .sum();
-    n + repeated
+    // `sequence[i..i + length]` is the longest stretch from `i` that occurs in `sequence[..i]`,
+    // the sequence the automaton holds, and `state` is its state.
+    let (mut state, mut length, mut total) = (0, 0, n);
+    for (i, &symbol) in sequence.iter().enumerate() {
+        while i + length < n
+            && let Some(next) = automaton.next(state, sequence[i + length])
+        {
+            state = next;
+            length += 1;
+        }
+        total += length;
+        automaton.push(symbol);
+        // Without its first symbol the stretch still occurs, now before position `i + 1`.
+        if length > 0 {
+            length -= 1;
+            state = automaton.shortened(state, length);
+        }
+    }
+    total
 }
 
 /// Fano's inequality for predictability `p`, minus the entropy: zero at the maximum `p`.
