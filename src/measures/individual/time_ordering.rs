@@ -204,7 +204,7 @@ pub fn validate_non_decreasing_within_ends(timestamps: &[i64], ends: &[u64]) -> 
 
 /// Is `timestamps[from - 1..to]` sorted? Branch-free so that it vectorizes.
 #[inline]
-fn non_decreasing(timestamps: &[i64], from: usize, to: usize) -> bool {
+pub(crate) fn non_decreasing(timestamps: &[i64], from: usize, to: usize) -> bool {
     if from >= to {
         return true;
     }

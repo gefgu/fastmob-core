@@ -1,0 +1,457 @@
+//! Distance measures for rows that are expected to be grouped by user and in time order.
+//!
+//! Each kernel checks that while it computes, so qualifying input is read from memory once, and
+//! returns `Ok(None)` as soon as a coordinate is not finite or time goes backwards within a user.
+//! The caller then takes the `indexed` kernel, which handles both.
+//!
+//! Long users are cut into pieces that run in parallel, and each piece is checked and measured a
+//! block at a time, while the block is still in cache.
+
+use rayon::prelude::*;
+
+use super::radius_of_gyration::Centre;
+use super::time_ordering::non_decreasing;
+use crate::utils::haversine::adjacent_haversine_distances_into_km;
+use crate::utils::helpers::{user_range, validate_coord_ends};
+
+/// Jumps checked and measured at a time.
+const BLOCK: usize = 1 << 10;
+
+/// Rows one task handles. A multiple of [`BLOCK`], so a user's jumps fall into the same SIMD
+/// lanes however many pieces the user is cut into.
+const PIECE: usize = 1 << 16;
+
+/// Rows of one user that one task handles: the jumps that end at rows `from..to`.
+#[derive(Clone, Copy)]
+struct Piece {
+    user: usize,
+    from: usize,
+    to: usize,
+}
+
+/// Every user's jumps, in pieces. A user with a single point has one empty piece, so that the
+/// point is still checked.
+fn jump_pieces(ends: &[usize]) -> Vec<Piece> {
+    let mut pieces = Vec::with_capacity(ends.len());
+    for user in 0..ends.len() {
+        let rows = user_range(ends, user);
+        if rows.is_empty() {
+            continue;
+        }
+        let mut from = rows.start + 1;
+        loop {
+            let to = rows.end.min(from + PIECE);
+            pieces.push(Piece { user, from, to });
+            if to == rows.end {
+                break;
+            }
+            from = to;
+        }
+    }
+    pieces
+}
+
+/// `true` if every value is finite. Branch-free so that it vectorizes.
+fn finite(values: &[f64]) -> bool {
+    values.iter().fold(true, |ok, v| ok & v.is_finite())
+}
+
+/// Calls `f` with the jumps of `piece` a block at a time, each with the position of its first one
+/// within the piece. `None` if a point is not finite or time goes backwards.
+fn for_each_block(
+    latitudes: &[f64],
+    longitudes: &[f64],
+    timestamps: &[i64],
+    piece: Piece,
+    mut f: impl FnMut(usize, &[f64]),
+) -> Option<()> {
+    let mut distances = [0.0; BLOCK];
+    let mut from = piece.from;
+    loop {
+        let to = piece.to.min(from + BLOCK);
+        let rows = from - 1..to;
+        if !(finite(&latitudes[rows.clone()])
+            && finite(&longitudes[rows.clone()])
+            && non_decreasing(timestamps, from, to))
+        {
+            return None;
+        }
+        let jumps = &mut distances[..to - from];
+        adjacent_haversine_distances_into_km(latitudes, longitudes, from - 1, to, jumps);
+        f(from - piece.from, jumps);
+        if to == piece.to {
+            return Some(());
+        }
+        from = to;
+    }
+}
+
+fn validate(
+    latitudes: &[f64],
+    longitudes: &[f64],
+    timestamps: &[i64],
+    ends: &[usize],
+) -> Result<(), String> {
+    validate_coord_ends(latitudes, longitudes, ends)?;
+    if timestamps.len() != latitudes.len() {
+        return Err("timestamps and coordinates must have the same length".to_string());
+    }
+    Ok(())
+}
+
+/// `(value_starts, value_ends, values)`, as in
+/// [`jump_lengths_presorted_impl`](super::jump_lengths::jump_lengths_presorted_impl).
+pub type JumpLengths = (Vec<usize>, Vec<usize>, Vec<f64>);
+
+/// [`jump_lengths_presorted_impl`](super::jump_lengths::jump_lengths_presorted_impl) that checks
+/// the rows: `None` if they do not qualify (see the module docs).
+pub fn jump_lengths_checked_impl(
+    latitudes: &[f64],
+    longitudes: &[f64],
+    timestamps: &[i64],
+    ends: &[usize],
+) -> Result<Option<JumpLengths>, String> {
+    validate(latitudes, longitudes, timestamps, ends)?;
+    let mut value_starts = Vec::with_capacity(ends.len());
+    let mut value_ends = Vec::with_capacity(ends.len());
+    let mut total = 0usize;
+    for user in 0..ends.len() {
+        value_starts.push(total);
+        total += user_range(ends, user).len().saturating_sub(1);
+        value_ends.push(total);
+    }
+
+    let pieces = jump_pieces(ends);
+    let mut values = vec![0.0; total];
+    let mut rest = values.as_mut_slice();
+    let mut work = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        let (out, next) = rest.split_at_mut(piece.to - piece.from);
+        work.push((piece, out));
+        rest = next;
+    }
+    let qualifies = work.into_par_iter().all(|(piece, out)| {
+        for_each_block(latitudes, longitudes, timestamps, piece, |at, jumps| {
+            out[at..at + jumps.len()].copy_from_slice(jumps);
+        })
+        .is_some()
+    });
+    Ok(qualifies.then_some((value_starts, value_ends, values)))
+}
+
+/// One value per piece of jumps, `None` if the rows do not qualify.
+fn fold_jumps(
+    latitudes: &[f64],
+    longitudes: &[f64],
+    timestamps: &[i64],
+    pieces: &[Piece],
+    fold: impl Fn(f64, f64) -> f64 + Sync,
+) -> Option<Vec<f64>> {
+    pieces
+        .par_iter()
+        .map(|&piece| {
+            let mut value = 0.0;
+            for_each_block(latitudes, longitudes, timestamps, piece, |_, jumps| {
+                value = jumps.iter().copied().fold(value, &fold);
+            })?;
+            Some(value)
+        })
+        .collect()
+}
+
+/// [`total_distance_presorted_impl`](super::total_distance::total_distance_presorted_impl) that
+/// checks the rows: `None` if they do not qualify (see the module docs).
+pub fn total_distance_checked_impl(
+    latitudes: &[f64],
+    longitudes: &[f64],
+    timestamps: &[i64],
+    ends: &[usize],
+) -> Result<Option<Vec<f64>>, String> {
+    validate(latitudes, longitudes, timestamps, ends)?;
+    let pieces = jump_pieces(ends);
+    let Some(sums) = fold_jumps(latitudes, longitudes, timestamps, &pieces, |a, b| a + b) else {
+        return Ok(None);
+    };
+    let mut totals = vec![0.0; ends.len()];
+    for (piece, sum) in pieces.iter().zip(sums) {
+        totals[piece.user] += sum;
+    }
+    Ok(Some(totals))
+}
+
+/// [`maximum_distance_impl`](super::maximum_distance::maximum_distance_impl) that checks the
+/// rows: `None` if they do not qualify (see the module docs).
+pub fn maximum_distance_checked_impl(
+    latitudes: &[f64],
+    longitudes: &[f64],
+    timestamps: &[i64],
+    ends: &[usize],
+) -> Result<Option<Vec<f64>>, String> {
+    validate(latitudes, longitudes, timestamps, ends)?;
+    let pieces = jump_pieces(ends);
+    let Some(maxima) = fold_jumps(latitudes, longitudes, timestamps, &pieces, f64::max) else {
+        return Ok(None);
+    };
+    let mut longest: Vec<f64> = (0..ends.len())
+        .map(|user| {
+            if user_range(ends, user).len() < 2 {
+                f64::NAN
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    for (piece, max) in pieces.iter().zip(maxima) {
+        if piece.to > piece.from {
+            longest[piece.user] = longest[piece.user].max(max);
+        }
+    }
+    Ok(Some(longest))
+}
+
+/// `(radius_km, is_valid)`, one value per user.
+pub type Radii = (Vec<f64>, Vec<bool>);
+
+/// [`radius_of_gyration_presorted_impl`](super::radius_of_gyration::radius_of_gyration_presorted_impl)
+/// that checks the coordinates: `None` if one is not finite. Time order does not matter.
+///
+/// The sums of a user with more than 65 536 points are added piece by piece, which can change the
+/// last bits of the result.
+pub fn radius_of_gyration_checked_impl(
+    latitudes: &[f64],
+    longitudes: &[f64],
+    ends: &[usize],
+) -> Result<Option<Radii>, String> {
+    validate_coord_ends(latitudes, longitudes, ends)?;
+    let pieces: Vec<(usize, usize, usize)> = (0..ends.len())
+        .flat_map(|user| {
+            let rows = user_range(ends, user);
+            rows.clone()
+                .step_by(PIECE)
+                .map(move |from| (user, from, rows.end.min(from + PIECE)))
+        })
+        .collect();
+
+    // 1. The centre of mass of each user.
+    let sums: Option<Vec<(f64, f64)>> = pieces
+        .par_iter()
+        .map(|&(_, from, to)| {
+            let (lats, lngs) = (&latitudes[from..to], &longitudes[from..to]);
+            (finite(lats) && finite(lngs)).then(|| {
+                lats.iter()
+                    .zip(lngs)
+                    .fold((0.0, 0.0), |(a, b), (&lat, &lng)| (a + lat, b + lng))
+            })
+        })
+        .collect();
+    let Some(sums) = sums else {
+        return Ok(None);
+    };
+    let mut totals = vec![(0.0, 0.0); ends.len()];
+    for (&(user, _, _), (lat, lng)) in pieces.iter().zip(sums) {
+        totals[user].0 += lat;
+        totals[user].1 += lng;
+    }
+    let centres: Vec<Centre> = totals
+        .iter()
+        .enumerate()
+        .map(|(user, &(lat, lng))| Centre::from_sums(lat, lng, user_range(ends, user).len()))
+        .collect();
+
+    // 2. The squared distances to it.
+    let squares: Vec<f64> = pieces
+        .par_iter()
+        .map(|&(user, from, to)| {
+            (from..to)
+                .map(|row| centres[user].squared_distance(latitudes[row], longitudes[row]))
+                .sum()
+        })
+        .collect();
+    let mut total_squares = vec![0.0; ends.len()];
+    for (&(user, _, _), square) in pieces.iter().zip(squares) {
+        total_squares[user] += square;
+    }
+
+    Ok(Some(
+        total_squares
+            .iter()
+            .enumerate()
+            .map(|(user, &square)| {
+                let n = user_range(ends, user).len();
+                if n == 0 {
+                    (0.0, false)
+                } else {
+                    ((square / n as f64).sqrt(), true)
+                }
+            })
+            .unzip(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::measures::individual::jump_lengths::jump_lengths_presorted_impl;
+    use crate::measures::individual::maximum_distance::maximum_distance_impl;
+    use crate::measures::individual::radius_of_gyration::radius_of_gyration_presorted_impl;
+    use crate::measures::individual::total_distance::total_distance_presorted_impl;
+
+    /// Latitudes, longitudes, timestamps and ends for users of the given lengths. Time restarts
+    /// with each user.
+    fn rows(lengths: &[usize]) -> (Vec<f64>, Vec<f64>, Vec<i64>, Vec<usize>) {
+        let (mut lats, mut lngs, mut times, mut ends) =
+            (Vec::new(), Vec::new(), Vec::new(), vec![]);
+        for &length in lengths {
+            for i in 0..length {
+                let row = lats.len() as f64;
+                lats.push(40.0 + (row * 0.013).sin());
+                lngs.push(116.0 + (row * 0.007).cos());
+                times.push(i as i64 / 3);
+            }
+            ends.push(lats.len());
+        }
+        (lats, lngs, times, ends)
+    }
+
+    /// Lengths around the block and piece boundaries, with empty and single-point users.
+    const LENGTHS: [usize; 12] = [
+        0,
+        1,
+        2,
+        3,
+        BLOCK,
+        BLOCK + 1,
+        BLOCK + 2,
+        PIECE,
+        PIECE + 1,
+        PIECE + 2,
+        0,
+        2 * PIECE + 77,
+    ];
+
+    fn assert_close(actual: &[f64], expected: &[f64]) {
+        assert_eq!(actual.len(), expected.len());
+        for (a, e) in actual.iter().zip(expected) {
+            assert!(
+                (a - e).abs() <= 1e-9 * e.abs() || (a.is_nan() && e.is_nan()),
+                "{a} != {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn agrees_with_the_kernels_that_take_checked_rows() {
+        let (lats, lngs, times, ends) = rows(&LENGTHS);
+
+        let jumps = jump_lengths_checked_impl(&lats, &lngs, &times, &ends)
+            .unwrap()
+            .unwrap();
+        let expected = jump_lengths_presorted_impl(&lats, &lngs, &ends).unwrap();
+        assert_eq!(jumps.0, expected.0);
+        assert_eq!(jumps.1, expected.1);
+        assert_close(&jumps.2, &expected.2);
+
+        let totals = total_distance_checked_impl(&lats, &lngs, &times, &ends)
+            .unwrap()
+            .unwrap();
+        assert_close(
+            &totals,
+            &total_distance_presorted_impl(&lats, &lngs, &ends).unwrap(),
+        );
+
+        let longest = maximum_distance_checked_impl(&lats, &lngs, &times, &ends)
+            .unwrap()
+            .unwrap();
+        assert_close(
+            &longest,
+            &maximum_distance_impl(&lats, &lngs, &ends).unwrap(),
+        );
+
+        let (radii, validity) = radius_of_gyration_checked_impl(&lats, &lngs, &ends)
+            .unwrap()
+            .unwrap();
+        let expected = radius_of_gyration_presorted_impl(&lats, &lngs, &ends);
+        assert_close(&radii, &expected.0);
+        assert_eq!(validity, expected.1);
+    }
+
+    /// Which of the four kernels accept the rows.
+    fn accepted(lats: &[f64], lngs: &[f64], times: &[i64], ends: &[usize]) -> [bool; 4] {
+        [
+            jump_lengths_checked_impl(lats, lngs, times, ends)
+                .unwrap()
+                .is_some(),
+            total_distance_checked_impl(lats, lngs, times, ends)
+                .unwrap()
+                .is_some(),
+            maximum_distance_checked_impl(lats, lngs, times, ends)
+                .unwrap()
+                .is_some(),
+            radius_of_gyration_checked_impl(lats, lngs, ends)
+                .unwrap()
+                .is_some(),
+        ]
+    }
+
+    #[test]
+    fn rejects_a_coordinate_that_is_not_finite_wherever_it_is() {
+        let lengths = [1, 2, BLOCK + 2, PIECE + 2, 1];
+        let (lats, lngs, times, ends) = rows(&lengths);
+        let n = lats.len();
+        // Single-point users, both rows of a short one, and around a block and a piece end.
+        let big = 3 + BLOCK + 2;
+        for row in [
+            0,
+            1,
+            2,
+            3,
+            3 + BLOCK,
+            3 + BLOCK + 1,
+            big + PIECE,
+            big + PIECE + 1,
+            n - 1,
+        ] {
+            for value in [f64::NAN, f64::INFINITY] {
+                let mut bad = lats.clone();
+                bad[row] = value;
+                assert_eq!(accepted(&bad, &lngs, &times, &ends), [false; 4], "{row}");
+                let mut bad = lngs.clone();
+                bad[row] = value;
+                assert_eq!(accepted(&lats, &bad, &times, &ends), [false; 4], "{row}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_time_going_backwards_within_a_user_only() {
+        let (lats, lngs, times, ends) = rows(&[5, BLOCK + 3, PIECE + 3]);
+        // `rows` restarts time with each user, which is allowed.
+        assert_eq!(accepted(&lats, &lngs, &times, &ends), [true; 4]);
+        for row in [
+            1,
+            4,
+            5 + BLOCK,
+            5 + BLOCK + 1,
+            BLOCK + 8 + PIECE,
+            BLOCK + 8 + PIECE + 1,
+        ] {
+            let mut bad = times.clone();
+            bad[row] = bad[row - 1] - 1;
+            // Radius of gyration does not depend on order.
+            assert_eq!(
+                accepted(&lats, &lngs, &bad, &ends),
+                [false, false, false, true],
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_columns_and_ends_that_do_not_match() {
+        let (lats, lngs, times, _) = rows(&[3]);
+        assert!(jump_lengths_checked_impl(&lats, &lngs[1..], &times, &[3]).is_err());
+        assert!(total_distance_checked_impl(&lats, &lngs, &times[1..], &[3]).is_err());
+        assert!(maximum_distance_checked_impl(&lats, &lngs, &times, &[4]).is_err());
+        assert!(radius_of_gyration_checked_impl(&lats, &lngs, &[2, 1]).is_err());
+    }
+}

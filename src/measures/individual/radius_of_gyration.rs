@@ -22,24 +22,44 @@ fn rog_of_rows(
     let (lat_sum, lng_sum) = rows.clone().fold((0.0f64, 0.0f64), |(ls, ns), idx| {
         (ls + latitudes[idx], ns + longitudes[idx])
     });
-    let cm_lat_rad = (lat_sum / n as f64).to_radians();
-    let cm_lng_rad = (lng_sum / n as f64).to_radians();
-    let cos_cm_lat = cm_lat_rad.cos();
-
-    // Haversine distance to the centre, with the centre's terms computed once.
+    let centre = Centre::from_sums(lat_sum, lng_sum, n);
     let sum_sq: f64 = rows
-        .map(|idx| {
-            let lat_rad = latitudes[idx].to_radians();
-            let dlat = lat_rad - cm_lat_rad;
-            let dlng = longitudes[idx].to_radians() - cm_lng_rad;
-            let a = (dlat / 2.0).sin().powi(2)
-                + cos_cm_lat * lat_rad.cos() * (dlng / 2.0).sin().powi(2);
-            let d = 2.0 * a.sqrt().asin() * EARTH_RADIUS_KM;
-            d * d
-        })
+        .map(|idx| centre.squared_distance(latitudes[idx], longitudes[idx]))
         .sum();
 
     (sum_sq / n as f64).sqrt()
+}
+
+/// A centre of mass, with its terms of the Haversine computed once.
+#[derive(Clone, Copy)]
+pub(crate) struct Centre {
+    lat_rad: f64,
+    lng_rad: f64,
+    cos_lat: f64,
+}
+
+impl Centre {
+    /// The plain mean of `n` latitudes and longitudes in degrees, from their sums.
+    pub(crate) fn from_sums(lat_sum: f64, lng_sum: f64, n: usize) -> Self {
+        let lat_rad = (lat_sum / n as f64).to_radians();
+        Self {
+            lat_rad,
+            lng_rad: (lng_sum / n as f64).to_radians(),
+            cos_lat: lat_rad.cos(),
+        }
+    }
+
+    /// The squared Haversine distance in km² from the centre to a point in degrees.
+    #[inline]
+    pub(crate) fn squared_distance(self, latitude: f64, longitude: f64) -> f64 {
+        let lat_rad = latitude.to_radians();
+        let dlat = lat_rad - self.lat_rad;
+        let dlng = longitude.to_radians() - self.lng_rad;
+        let a =
+            (dlat / 2.0).sin().powi(2) + self.cos_lat * lat_rad.cos() * (dlng / 2.0).sin().powi(2);
+        let d = 2.0 * a.sqrt().asin() * EARTH_RADIUS_KM;
+        d * d
+    }
 }
 
 /// Radius of gyration of rows `start..end`; 0 if empty.

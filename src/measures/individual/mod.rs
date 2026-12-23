@@ -5,6 +5,7 @@
 //! rows that are null or non-finite.
 
 pub mod activity;
+pub mod checked;
 pub mod diversity;
 pub mod entropy;
 pub mod home_location;
