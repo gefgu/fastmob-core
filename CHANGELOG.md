@@ -94,4 +94,6 @@ Other results:
   comparing every pair of positions, so they take linear instead of quadratic time. The values are
   the same.
 - `radius_of_gyration_checked_impl` measures distances with NumKong's SIMD Haversine (feature
-  `numkong`); latitudes past 90 degrees or longitudes past 360 keep the scalar formula.
+  `numkong`); latitudes past 90 degrees or longitudes past 360 keep the scalar formula. Each
+  user's centre of mass is still summed in row order, so that the radius of a user who barely
+  moves does not change.

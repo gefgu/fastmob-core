@@ -213,17 +213,45 @@ pub fn maximum_distance_checked_impl(
 /// `(radius_km, is_valid)`, one value per user.
 pub type Radii = (Vec<f64>, Vec<bool>);
 
+/// The sum of `values`, added in order; `None` if one is not finite.
+fn finite_sum(values: &[f64]) -> Option<f64> {
+    let (ok, sum) = values
+        .iter()
+        .fold((true, 0.0), |(ok, sum), &v| (ok & v.is_finite(), sum + v));
+    ok.then_some(sum)
+}
+
 /// [`radius_of_gyration_presorted_impl`](super::radius_of_gyration::radius_of_gyration_presorted_impl)
 /// that checks the coordinates: `None` if one is not finite. Time order does not matter.
 ///
-/// The sums of a user with more than 65 536 points are added piece by piece, which can change the
-/// last bits of the result.
+/// Each user's centre of mass is summed in row order, as in the kernels that take checked rows:
+/// for a user who barely moves, the radius is no larger than the rounding of that sum, so adding
+/// it up in pieces would change the result. Only the squared distances are added piece by piece.
 pub fn radius_of_gyration_checked_impl(
     latitudes: &[f64],
     longitudes: &[f64],
     ends: &[usize],
 ) -> Result<Option<Radii>, String> {
     validate_coord_ends(latitudes, longitudes, ends)?;
+
+    // 1. The centre of mass of each user. A long user's two columns are summed side by side.
+    let centres: Option<Vec<Centre>> = (0..ends.len())
+        .into_par_iter()
+        .map(|user| {
+            let rows = user_range(ends, user);
+            let n = rows.len();
+            let (lats, lngs) = (&latitudes[rows.clone()], &longitudes[rows]);
+            let (lat, lng) = if n > PIECE {
+                rayon::join(|| finite_sum(lats), || finite_sum(lngs))
+            } else {
+                (finite_sum(lats), finite_sum(lngs))
+            };
+            Some(Centre::from_sums(lat?, lng?, n))
+        })
+        .collect();
+    let Some(centres) = centres else {
+        return Ok(None);
+    };
     let pieces: Vec<(usize, usize, usize)> = (0..ends.len())
         .flat_map(|user| {
             let rows = user_range(ends, user);
@@ -231,32 +259,6 @@ pub fn radius_of_gyration_checked_impl(
                 .step_by(PIECE)
                 .map(move |from| (user, from, rows.end.min(from + PIECE)))
         })
-        .collect();
-
-    // 1. The centre of mass of each user.
-    let sums: Option<Vec<(f64, f64)>> = pieces
-        .par_iter()
-        .map(|&(_, from, to)| {
-            let (lats, lngs) = (&latitudes[from..to], &longitudes[from..to]);
-            (finite(lats) && finite(lngs)).then(|| {
-                lats.iter()
-                    .zip(lngs)
-                    .fold((0.0, 0.0), |(a, b), (&lat, &lng)| (a + lat, b + lng))
-            })
-        })
-        .collect();
-    let Some(sums) = sums else {
-        return Ok(None);
-    };
-    let mut totals = vec![(0.0, 0.0); ends.len()];
-    for (&(user, _, _), (lat, lng)) in pieces.iter().zip(sums) {
-        totals[user].0 += lat;
-        totals[user].1 += lng;
-    }
-    let centres: Vec<Centre> = totals
-        .iter()
-        .enumerate()
-        .map(|(user, &(lat, lng))| Centre::from_sums(lat, lng, user_range(ends, user).len()))
         .collect();
 
     // 2. The squared distances to it.
@@ -530,6 +532,27 @@ mod tests {
         assert!(total_distance_checked_impl(&lats, &lngs, &times[1..], &[3]).is_err());
         assert!(maximum_distance_checked_impl(&lats, &lngs, &times, &[4]).is_err());
         assert!(radius_of_gyration_checked_impl(&lats, &lngs, &[2, 1]).is_err());
+    }
+
+    #[test]
+    fn radius_of_gyration_of_a_long_user_who_barely_moves() {
+        // Centimetres of spread: the radius is as small as the rounding of the centre of mass.
+        let n = 17 * PIECE + 5;
+        let lats: Vec<f64> = (0..n)
+            .map(|row| 39.984094 + 9e-8 * (row as f64 * 0.7).sin())
+            .collect();
+        let lngs: Vec<f64> = (0..n)
+            .map(|row| 116.319236 + 9e-8 * (row as f64 * 1.3).cos())
+            .collect();
+        for ends in [vec![n], vec![3, 2 * PIECE + 7, n]] {
+            let (radii, _) = radius_of_gyration_checked_impl(&lats, &lngs, &ends)
+                .unwrap()
+                .unwrap();
+            assert_close(
+                &radii,
+                &radius_of_gyration_presorted_impl(&lats, &lngs, &ends).0,
+            );
+        }
     }
 
     #[test]
