@@ -90,10 +90,6 @@ fn radius_and_displacement_read_milliseconds() {
     let r = rows();
     let (lats, lngs) = (&r.lats, &r.lngs);
     assert_eq!(
-        k_radius_of_gyration_impl(lats, lngs, &r.ms, &RANGES, 2),
-        k_radius_of_gyration_impl(lats, lngs, &r.seconds, &RANGES, 2)
-    );
-    assert_eq!(
         k_radius_of_gyration_from_ends_impl(lats, lngs, &r.ms, &ENDS, 2),
         k_radius_of_gyration_from_ends_impl(lats, lngs, &r.seconds, &ENDS, 2)
     );

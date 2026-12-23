@@ -4,7 +4,7 @@ use rayon::prelude::*;
 
 use crate::utils::haversine::haversine_km;
 use crate::utils::helpers::{user_range, validate_mask};
-use crate::utils::{validate_coord_ends, validate_coord_ranges, validate_indexed_coord_ends};
+use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 
 /// Checks that there is one `(lat, lng)` home per user.
 fn validate_homes(home_lats: &[f64], home_lngs: &[f64], users: usize) -> Result<(), String> {
@@ -28,34 +28,8 @@ fn farthest_km(
         .fold(0.0f64, f64::max)
 }
 
-/// Farthest distance in km from user `i`'s home, over range `i`.
-pub fn max_distance_from_point_impl(
-    home_lats: &[f64],
-    home_lngs: &[f64],
-    latitudes: &[f64],
-    longitudes: &[f64],
-    ranges: &[(usize, usize)],
-) -> Result<Vec<f64>, String> {
-    validate_homes(home_lats, home_lngs, ranges.len())?;
-    if latitudes.len() != longitudes.len() {
-        return Err("latitudes and longitudes must have the same length".to_string());
-    }
-    validate_coord_ranges(latitudes, longitudes, ranges)?;
-
-    let results: Vec<f64> = ranges
-        .par_iter()
-        .enumerate()
-        .map(|(i, &(start, end))| {
-            let home = (home_lats[i], home_lngs[i]);
-            farthest_km(home, latitudes, longitudes, start..end)
-        })
-        .collect();
-
-    Ok(results)
-}
-
-/// [`max_distance_from_point_impl`] for cumulative `ends`, skipping null rows. Coordinates of
-/// the other rows must be finite.
+/// Farthest distance in km from user `i`'s home over their rows, given cumulative `ends`,
+/// skipping null rows. Coordinates of the other rows must be finite.
 pub fn max_distance_from_point_from_ends_impl(
     home_lats: &[f64],
     home_lngs: &[f64],

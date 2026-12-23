@@ -3,42 +3,11 @@
 use rayon::prelude::*;
 
 use super::valid_points;
-use crate::utils::haversine::{adjacent_haversine_max_km, haversine_km};
+use crate::utils::haversine::haversine_km;
 use crate::utils::helpers::{user_range, validate_mask};
-use crate::utils::{ranges_from_ends, validate_coord_ranges, validate_indexed_coord_ends};
+use crate::utils::validate_indexed_coord_ends;
 
-/// Longest jump in km of each `(start, end)` range; NaN for ranges with fewer than two points.
-pub fn maximum_distance_ranges_impl(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    ranges: &[(usize, usize)],
-) -> Result<Vec<f64>, String> {
-    validate_coord_ranges(latitudes, longitudes, ranges)?;
-
-    let results: Vec<f64> = ranges
-        .par_iter()
-        .map(|&(start, end)| {
-            if end - start < 2 {
-                return f64::NAN;
-            }
-            adjacent_haversine_max_km(latitudes, longitudes, start, end)
-        })
-        .collect();
-
-    Ok(results)
-}
-
-/// [`maximum_distance_ranges_impl`] for cumulative `ends`.
-pub fn maximum_distance_impl(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    ends: &[usize],
-) -> Result<Vec<f64>, String> {
-    let ranges = ranges_from_ends(ends)?;
-    maximum_distance_ranges_impl(latitudes, longitudes, &ranges)
-}
-
-/// [`maximum_distance_impl`] through `indices`, skipping invalid points.
+/// Longest jump of each user, whose rows are read through `indices`, skipping invalid points.
 pub fn maximum_distance_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],

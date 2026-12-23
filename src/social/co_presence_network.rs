@@ -50,27 +50,6 @@ const DAY_MS: i64 = 86_400_000;
 /// (4 GiB).
 const MAX_BITMAP_WORDS: usize = 512 * 1024 * 1024;
 
-/// Structural metrics of a contact graph.
-pub struct ContactGraphMetrics {
-    /// Per node.
-    pub clustering_coefficient: Vec<f64>,
-    /// Per edge.
-    pub topological_overlap: Vec<f64>,
-}
-
-/// Clustering and overlap of a contact graph, without any RECAST null model or classification.
-///
-/// Edges must be unique, with endpoints below `node_count`.
-pub fn contact_graph_metrics(node_count: usize, from: &[u32], to: &[u32]) -> ContactGraphMetrics {
-    ContactGraphMetrics {
-        clustering_coefficient: local_clustering_coefficients(node_count, from, to),
-        topological_overlap: topological_overlaps(node_count, from, to)
-            .into_iter()
-            .map(f64::from)
-            .collect(),
-    }
-}
-
 fn edge(a: u32, b: u32) -> Edge {
     if a < b { (a, b) } else { (b, a) }
 }
@@ -1257,13 +1236,14 @@ mod tests {
 
     #[test]
     fn raw_contact_metrics_match_triangle_fixture() {
-        let metrics = contact_graph_metrics(4, &[0, 0, 1, 2], &[1, 2, 2, 3]);
+        let (from, to) = ([0, 0, 1, 2], [1, 2, 2, 3]);
         assert_eq!(
-            metrics.clustering_coefficient,
+            local_clustering_coefficients(4, &from, &to),
             vec![1.0, 1.0, 1.0 / 3.0, 0.0]
         );
-        assert!((metrics.topological_overlap[0] - 1.0 / 3.0).abs() < 1e-6);
-        assert_eq!(metrics.topological_overlap[1..], [0.25, 0.25, 0.0]);
+        let overlaps = topological_overlaps(4, &from, &to);
+        assert!((overlaps[0] - 1.0 / 3.0).abs() < 1e-6);
+        assert_eq!(overlaps[1..], [0.25, 0.25, 0.0]);
     }
 
     #[test]

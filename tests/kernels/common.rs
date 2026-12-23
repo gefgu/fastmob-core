@@ -151,19 +151,6 @@ impl Trips {
             .map(|w| distance_km(self.point(w[0]), self.point(w[1])))
             .collect()
     }
-
-    /// `(start, end)` of every user in presorted data.
-    pub fn ranges(&self) -> Vec<(usize, usize)> {
-        let mut start = 0;
-        self.ends
-            .iter()
-            .map(|&end| {
-                let range = (start, end);
-                start = end;
-                range
-            })
-            .collect()
-    }
 }
 
 /// Solves `a x = b` by Gaussian elimination with partial pivoting.

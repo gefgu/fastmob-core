@@ -173,14 +173,6 @@ fn cell_bit(n: usize, i: usize, j: usize) -> u64 {
     1u64 << (n * n - 1 - (i * n + j))
 }
 
-fn edges_to_mask(n: usize, edges: &[(u32, u32)]) -> u64 {
-    let mut adj = 0u64;
-    for &(u, v) in edges {
-        adj |= cell_bit(n, u as usize, v as usize);
-    }
-    adj
-}
-
 /// Canonical id of a graph of at most 6 nodes: the largest matrix over all relabellings that keep
 /// node 0 (home) in place, plus the node count.
 fn canonical_adjacency_mask(n: usize, adj: u64) -> i64 {
@@ -207,29 +199,6 @@ fn canonical_adjacency_mask(n: usize, adj: u64) -> i64 {
         }
     }
     ((n as i64) << 36) | best as i64
-}
-
-/// Canonical id of a directed graph whose node 0 is home; errors above 6 nodes.
-///
-/// # Panics
-///
-/// May panic if an edge names a node outside `0..n_nodes`.
-pub fn canonical_adjacency_form_internal(
-    n_nodes: usize,
-    edges: &[(u32, u32)],
-) -> Result<i64, String> {
-    if n_nodes > 6 {
-        return Err("This optimized function supports at most 6 nodes".to_string());
-    }
-    Ok(canonical_adjacency_mask(
-        n_nodes,
-        edges_to_mask(n_nodes, edges),
-    ))
-}
-
-/// [`canonical_adjacency_form_internal`] taking owned edges.
-pub fn canonical_adjacency_form(n_nodes: u32, edges: Vec<(u32, u32)>) -> Result<i64, String> {
-    canonical_adjacency_form_internal(n_nodes as usize, &edges)
 }
 
 /// The home-purpose node with the most time in visits starting between 22:00 and 06:00, or the
@@ -476,31 +445,6 @@ fn compute_daily_motifs_impl(
 
 /// Daily motifs of users whose rows are `indices[ends[u - 1]..ends[u]]`.
 #[allow(clippy::too_many_arguments)]
-pub fn compute_daily_motifs_indexed(
-    location_codes: &[u32],
-    purpose_codes: &[u16],
-    start_timestamps_us: &[i64],
-    end_timestamps_us: &[i64],
-    durations: Option<&[f64]>,
-    indices: &[usize],
-    ends: &[usize],
-    home_purpose_code: u16,
-) -> DailyMotifsResult {
-    compute_daily_motifs_indexed_with_options(
-        location_codes,
-        purpose_codes,
-        start_timestamps_us,
-        end_timestamps_us,
-        durations,
-        indices,
-        ends,
-        home_purpose_code,
-        DailyMotifOptions::default(),
-    )
-}
-
-/// [`compute_daily_motifs_indexed`] with [`DailyMotifOptions`].
-#[allow(clippy::too_many_arguments)]
 pub fn compute_daily_motifs_indexed_with_options(
     location_codes: &[u32],
     purpose_codes: &[u16],
@@ -527,30 +471,7 @@ pub fn compute_daily_motifs_indexed_with_options(
     )
 }
 
-/// [`compute_daily_motifs_indexed`] for presorted rows.
-#[allow(clippy::too_many_arguments)]
-pub fn compute_daily_motifs_presorted(
-    location_codes: &[u32],
-    purpose_codes: &[u16],
-    start_timestamps_us: &[i64],
-    end_timestamps_us: &[i64],
-    durations: Option<&[f64]>,
-    ends: &[usize],
-    home_purpose_code: u16,
-) -> DailyMotifsResult {
-    compute_daily_motifs_presorted_with_options(
-        location_codes,
-        purpose_codes,
-        start_timestamps_us,
-        end_timestamps_us,
-        durations,
-        ends,
-        home_purpose_code,
-        DailyMotifOptions::default(),
-    )
-}
-
-/// [`compute_daily_motifs_presorted`] with [`DailyMotifOptions`].
+/// [`compute_daily_motifs_indexed_with_options`] for presorted rows.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_daily_motifs_presorted_with_options(
     location_codes: &[u32],
@@ -577,35 +498,8 @@ pub fn compute_daily_motifs_presorted_with_options(
     )
 }
 
-/// [`compute_daily_motifs_indexed`] with purposes looked up in a `(user_idx, location_code)`
-/// table; rows missing from it get `unmatched_purpose_code`.
-#[allow(clippy::too_many_arguments)]
-pub fn compute_daily_motifs_indexed_joined(
-    location_codes: &[u32],
-    start_timestamps_us: &[i64],
-    end_timestamps_us: &[i64],
-    durations: Option<&[f64]>,
-    indices: &[usize],
-    ends: &[usize],
-    home_purpose_code: u16,
-    lookup: &FxHashMap<(u32, u32), u16>,
-    unmatched_purpose_code: u16,
-) -> DailyMotifsResult {
-    compute_daily_motifs_indexed_joined_with_options(
-        location_codes,
-        start_timestamps_us,
-        end_timestamps_us,
-        durations,
-        indices,
-        ends,
-        home_purpose_code,
-        lookup,
-        unmatched_purpose_code,
-        DailyMotifOptions::default(),
-    )
-}
-
-/// [`compute_daily_motifs_indexed_joined`] with [`DailyMotifOptions`].
+/// [`compute_daily_motifs_indexed_with_options`] with purposes looked up in a
+/// `(user_idx, location_code)` table; rows missing from it get `unmatched_purpose_code`.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_daily_motifs_indexed_joined_with_options(
     location_codes: &[u32],
@@ -637,32 +531,7 @@ pub fn compute_daily_motifs_indexed_joined_with_options(
     )
 }
 
-/// [`compute_daily_motifs_indexed_joined`] for presorted rows.
-#[allow(clippy::too_many_arguments)]
-pub fn compute_daily_motifs_presorted_joined(
-    location_codes: &[u32],
-    start_timestamps_us: &[i64],
-    end_timestamps_us: &[i64],
-    durations: Option<&[f64]>,
-    ends: &[usize],
-    home_purpose_code: u16,
-    lookup: &FxHashMap<(u32, u32), u16>,
-    unmatched_purpose_code: u16,
-) -> DailyMotifsResult {
-    compute_daily_motifs_presorted_joined_with_options(
-        location_codes,
-        start_timestamps_us,
-        end_timestamps_us,
-        durations,
-        ends,
-        home_purpose_code,
-        lookup,
-        unmatched_purpose_code,
-        DailyMotifOptions::default(),
-    )
-}
-
-/// [`compute_daily_motifs_presorted_joined`] with [`DailyMotifOptions`].
+/// [`compute_daily_motifs_indexed_joined_with_options`] for presorted rows.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_daily_motifs_presorted_joined_with_options(
     location_codes: &[u32],
@@ -699,9 +568,17 @@ mod tests {
 
     #[test]
     fn canonicalization_keeps_node_zero_anchored() {
-        let left = canonical_adjacency_form_internal(3, &[(0, 1), (1, 2)]).unwrap();
-        let right = canonical_adjacency_form_internal(3, &[(1, 0), (0, 2)]).unwrap();
-        assert_ne!(left, right);
+        assert_ne!(motif(3, &[(0, 1), (1, 2)]), motif(3, &[(1, 0), (0, 2)]));
+    }
+
+    #[test]
+    fn the_canonical_form_ignores_the_labels_of_the_places_away_from_home() {
+        let edges = [(0, 3), (3, 1), (1, 0), (0, 2), (2, 0)];
+        // Nodes 1, 2 and 3 renamed to 3, 1 and 2.
+        let renamed = edges.map(|(a, b)| ([0, 3, 1, 2][a as usize], [0, 3, 1, 2][b as usize]));
+        assert_eq!(motif(4, &edges), motif(4, &renamed));
+        assert_eq!(motif(4, &edges) >> 36, 4);
+        assert_eq!(motif(0, &[]), 0);
     }
 
     #[test]
@@ -732,7 +609,7 @@ mod tests {
         let ends: Vec<usize> = vec![4, 8];
         let home_purpose_code = 0u16;
 
-        let flat_result = compute_daily_motifs_indexed(
+        let flat_result = compute_daily_motifs_indexed_with_options(
             &location_codes,
             &purpose_codes,
             &start_timestamps_us,
@@ -741,6 +618,7 @@ mod tests {
             &indices,
             &ends,
             home_purpose_code,
+            DailyMotifOptions::default(),
         )
         .unwrap();
 
@@ -751,7 +629,7 @@ mod tests {
         lookup.insert((1, 21), 1);
         let unmatched_purpose_code = 2u16;
 
-        let lookup_result = compute_daily_motifs_indexed_joined(
+        let lookup_result = compute_daily_motifs_indexed_joined_with_options(
             &location_codes,
             &start_timestamps_us,
             &end_timestamps_us,
@@ -761,6 +639,7 @@ mod tests {
             home_purpose_code,
             &lookup,
             unmatched_purpose_code,
+            DailyMotifOptions::default(),
         )
         .unwrap();
 
@@ -801,7 +680,10 @@ mod tests {
     }
 
     fn motif(n_nodes: usize, edges: &[(u32, u32)]) -> i64 {
-        canonical_adjacency_form_internal(n_nodes, edges).unwrap()
+        let adjacency = edges.iter().fold(0, |bits, &(from, to)| {
+            bits | cell_bit(n_nodes, from as usize, to as usize)
+        });
+        canonical_adjacency_mask(n_nodes, adjacency)
     }
 
     /// Home, work, home, then a night at a friend's (location 3) until `friend_until`; the next

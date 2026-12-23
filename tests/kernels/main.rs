@@ -14,6 +14,7 @@ mod helpers;
 mod hierarchy;
 mod individual;
 mod interpolate;
+mod markov_diary;
 mod millisecond_times;
 mod motifs;
 mod next_location;

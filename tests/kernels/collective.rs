@@ -37,10 +37,6 @@ fn mean_square_displacement_averages_each_users_displacement_after_the_delay() {
         mean_square_displacement_indexed_impl::<f64>(&lats, &lngs, &[], &indices, &[8], 1.0, None)
             .is_err()
     );
-    close(
-        square_displacement_km2(0.0, 0.0, 2.0, 0.0),
-        4.0 * KM_PER_DEGREE.powi(2),
-    );
 }
 
 #[test]

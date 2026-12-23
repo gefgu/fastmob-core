@@ -25,17 +25,6 @@ fn timed_rows<T: Timestamp>(
         .collect()
 }
 
-/// Waiting times within rows `start..end`.
-pub fn waiting_times_for_range<T: Timestamp>(
-    timestamps: &[T],
-    start: usize,
-    end: usize,
-) -> Vec<f64> {
-    (start + 1..end)
-        .map(|idx| timestamps[idx].to_seconds() - timestamps[idx - 1].to_seconds())
-        .collect()
-}
-
 /// Waiting times between the rows `indices[start..end]`.
 pub fn waiting_times_for_indexed_range<T: Timestamp>(
     timestamps: &[T],
@@ -154,9 +143,4 @@ pub fn waiting_times_indexed_flat_impl<T: Timestamp>(
         }
     }
     Ok(waits)
-}
-
-/// [`waiting_times_impl`] taking owned vectors.
-pub fn waiting_times_seconds(timestamps_s: Vec<f64>, ends: Vec<usize>) -> WaitingTimesResult {
-    waiting_times_impl(&timestamps_s, &ends)
 }

@@ -1,11 +1,47 @@
 # Changelog
 
-## 0.3.1
+## 0.4.0
 
-No public function of 0.3.0 was removed. Several results and error cases differ, and some calls
-need a type written out: the timed kernels and a few others became generic, so the compiler can no
+45 public items that the `fastmob` package did not call were removed (listed below). Several results and
+error cases differ too, and some calls need a type written out: the timed kernels and a few others became generic, so the compiler can no
 longer infer the type of an empty literal or of a `collect()` passed straight in, as in
 `waiting_times_impl(&[], &[])` or `real_entropy_users(ids.collect(), ranges, false)`.
+
+### Removed
+
+Each had a counterpart that is kept, or was a step only its own tests used.
+
+Per-user measures (`measures::individual`):
+
+- Kernels over `(start, end)` ranges and over presorted rows: `jump_lengths_presorted_impl`,
+  `write_jump_lengths_presorted_range`, `total_distance_impl`, `total_distance_presorted_impl`,
+  `maximum_distance_impl`, `maximum_distance_ranges_impl`, `radius_of_gyration_presorted_impl`,
+  `rog_for_presorted_slices`, `rog_for_indexed_slice`, `max_distance_from_point_impl`,
+  `k_radius_of_gyration_impl`, `home_location_impl`, `number_of_visits_impl`,
+  `number_of_locations_impl`. Use the `_try_presorted` kernels (`try_presorted`), the `_from_ends`
+  ones, or the `_indexed` ones.
+- `radius_of_gyration_indexed_impl` and `number_of_visits_indexed_impl`: use
+  `radius_of_gyration_grouped_impl` and `number_of_visits_grouped_impl`, which take the user of each row.
+- `location_frequency_indexed_impl`, `location_frequency_indexed_with_row_validity_impl` and
+  `recency_rank_indexed_impl`: use the `_values` functions.
+- `compute_daily_motifs_indexed`, `_presorted`, `_indexed_joined` and `_presorted_joined`: use the
+  `_with_options` functions with `DailyMotifOptions::default()`.
+- `canonical_adjacency_form`, `canonical_adjacency_form_internal`, `k_radius_of_gyration_km`,
+  `presorted_ranges_for_u32_codes`, `runs_are_grouped`, `waiting_times_for_range`,
+  `waiting_times_seconds` (use `waiting_times_impl`).
+
+Elsewhere:
+
+- `preprocessing::stay_locations_rs`, an older stay detector (use `preprocessing::stay_locations`),
+  and `preprocessing::simplify::corridor::farthest_feasible_index`.
+- `social::co_presence_network::contact_graph_metrics` and `ContactGraphMetrics`: call
+  `local_clustering_coefficients` and `topological_overlaps`.
+- `models`: `model_distance_matrix_impl`, `model_truncated_power_law_samples`, `gravity_od_row_impl`
+  (use `gravity_od_row_seq`, which returns running sums).
+- `measures`: `time_bin_matrix_jsd_impl`, `square_displacement_km2`.
+- `utils`: `adjacent_haversine_distances_km` (use `adjacent_haversine_distances_into_km`),
+  `adjacent_haversine_sum_km`, `adjacent_haversine_max_km`, `unproject_local_planar_km`,
+  `validate_coord_ranges`, `debug_assert_disjoint_ranges`.
 
 ### Memory safety
 
@@ -56,7 +92,7 @@ Privacy:
 
 Simplification:
 
-- Chan-Chin, Imai-Iri and `farthest_feasible_index` only accept a segment if every point it
+- Chan-Chin and Imai-Iri only accept a segment if every point it
   skips is within the tolerance. Results change wherever a point was out of bounds: more points
   are kept. Moving traces can take up to about 2.5 times as long as in 0.3.0; long stops are
   faster than in 0.3.0.

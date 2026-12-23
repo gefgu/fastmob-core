@@ -173,8 +173,20 @@ mod tests {
     use super::*;
     use crate::utils::haversine::{
         local_planar_km_params, point_to_segment_distance_km, project_local_planar_km,
-        unproject_local_planar_km,
     };
+
+    /// `(lats, lngs)` of points given in the local plane: the inverse of the projection.
+    fn unproject(points: &[(f64, f64)], cos_mean_lat: f64) -> (Vec<f64>, Vec<f64>) {
+        // The radius the projection uses.
+        let radius_km = 6371.0088;
+        points
+            .iter()
+            .map(|&(x, y)| {
+                let lat = (y / radius_km).to_degrees();
+                (lat, (x / (radius_km * cos_mean_lat)).to_degrees())
+            })
+            .unzip()
+    }
 
     /// A random trajectory given in km around a point near Paris.
     fn random_trajectory(rng: &mut Xoshiro256PlusPlus) -> (Vec<f64>, Vec<f64>) {
@@ -210,8 +222,8 @@ mod tests {
                 (origin.0 + x, origin.1 + y)
             })
             .collect();
-        let (mean_lat_rad, cos_mean_lat) = local_planar_km_params(&[48.85]);
-        unproject_local_planar_km(&points, mean_lat_rad, cos_mean_lat)
+        let (_, cos_mean_lat) = local_planar_km_params(&[48.85]);
+        unproject(&points, cos_mean_lat)
     }
 
     /// The largest distance from a dropped point to the output segment that replaces it.

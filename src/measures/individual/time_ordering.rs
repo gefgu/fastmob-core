@@ -253,22 +253,6 @@ pub fn grouped_string_run_boundaries<O: Copy + Into<i64> + Sync>(
     Some((starts, ends))
 }
 
-/// `true` if the column is grouped: no value starts two runs. `starts` come from
-/// [`run_boundaries`].
-pub fn runs_are_grouped<T: std::hash::Hash + Eq>(values: &[T], starts: &[u64]) -> bool {
-    // Capped because an ungrouped column returns at its first repeat.
-    let mut seen =
-        FxHashSet::with_capacity_and_hasher(starts.len().min(1 << 16), Default::default());
-    starts
-        .iter()
-        .all(|&start| seen.insert(&values[start as usize]))
-}
-
-/// [`run_boundaries`] of a grouped column of user codes.
-pub fn presorted_ranges_for_u32_codes(codes: &[u32]) -> (Vec<u64>, Vec<u64>) {
-    run_boundaries(codes)
-}
-
 /// Below this many rows, timestamp validation stays on one thread.
 const VALIDATE_SEQUENTIAL_BELOW: usize = 1 << 15;
 
@@ -936,19 +920,6 @@ mod tests {
         }
         assert_eq!(run_boundaries_i64(&[]), (Vec::new(), Vec::new()));
         assert_eq!(run_boundaries_i64(&[4; 100]), (vec![0], vec![100]));
-    }
-
-    #[test]
-    fn runs_are_grouped_rejects_a_value_that_leads_two_runs() {
-        let grouped = [1i64, 1, 2, 2, 3];
-        let (starts, _) = run_boundaries(&grouped);
-        assert!(runs_are_grouped(&grouped, &starts));
-
-        let ungrouped = [1i64, 1, 2, 1];
-        let (starts, _) = run_boundaries(&ungrouped);
-        assert!(!runs_are_grouped(&ungrouped, &starts));
-
-        assert!(runs_are_grouped::<i64>(&[], &[]));
     }
 
     #[test]

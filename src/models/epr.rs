@@ -9,8 +9,8 @@ use rayon::prelude::*;
 use crate::constants::SECONDS_PER_HOUR;
 use crate::models::od::{CachedGravityOdRows, validate_equal_lengths};
 use crate::models::shared::{
-    cdf_choice, clear_visits, derive_agent_seed, draw_tpl, estimate_records_per_agent,
-    record_visit, sample_tpl_rng, validate_starting_locs, validate_starting_locs_length,
+    cdf_choice, clear_visits, derive_agent_seed, estimate_records_per_agent, record_visit,
+    sample_tpl_rng, validate_starting_locs, validate_starting_locs_length,
     weighted_choice_excluding,
 };
 
@@ -229,18 +229,38 @@ pub fn simulate_epr_agents_from_cached_od_impl(
     Ok((out_agents, out_lats, out_lons_, out_ts))
 }
 
-/// `n` draws from the truncated power law used for waiting times (see [`EprConfig::alpha`]).
-///
-/// Never returns if `xmin` or `lambda_` is not a positive finite number.
-pub fn model_truncated_power_law_samples(
-    xmin: f64,
-    alpha: f64,
-    lambda_: f64,
-    n: usize,
-    seed: u64,
-) -> Vec<f64> {
-    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
-    (0..n)
-        .map(|_| draw_tpl(&mut rng, xmin, alpha, lambda_))
-        .collect()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::shared::draw_tpl;
+
+    #[test]
+    fn waiting_times_follow_the_truncated_power_law() {
+        let (xmin, alpha, lambda) = (0.5, 1.8, 0.2);
+        let n = 100_000;
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(3);
+        let samples: Vec<f64> = (0..n)
+            .map(|_| draw_tpl(&mut rng, xmin, alpha, lambda))
+            .collect();
+        assert!(samples.iter().all(|&x| x >= xmin));
+        // Integral of the density up to `end`, by the midpoint rule.
+        let mass = |end: f64| -> f64 {
+            let steps = 200_000;
+            let width = (end - xmin) / f64::from(steps);
+            (0..steps)
+                .map(|i| {
+                    let x = xmin + (f64::from(i) + 0.5) * width;
+                    x.powf(-alpha) * (-lambda * x).exp() * width
+                })
+                .sum()
+        };
+        let total = mass(200.0);
+        for point in [0.7, 1.0, 2.0, 5.0, 15.0] {
+            let below = samples.iter().filter(|&&x| x <= point).count() as f64 / f64::from(n);
+            assert!(
+                (below - mass(point) / total).abs() < 0.01,
+                "at {point}: {below}"
+            );
+        }
+    }
 }

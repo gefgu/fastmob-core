@@ -6,31 +6,7 @@ use rayon::prelude::*;
 use crate::utils::haversine::EARTH_RADIUS_KM;
 #[cfg(feature = "numkong")]
 use crate::utils::haversine::haversine_radians_km;
-use crate::utils::helpers::{assert_mask_len, is_valid_point, user_range, validate_mask};
-
-/// Radius of gyration of the points at `rows`; 0 if there are none.
-///
-/// The centre of mass is the plain mean of latitudes and longitudes.
-fn rog_of_rows(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    rows: impl ExactSizeIterator<Item = usize> + Clone,
-) -> f64 {
-    let n = rows.len();
-    if n == 0 {
-        return 0.0;
-    }
-
-    let (lat_sum, lng_sum) = rows.clone().fold((0.0f64, 0.0f64), |(ls, ns), idx| {
-        (ls + latitudes[idx], ns + longitudes[idx])
-    });
-    let centre = Centre::from_sums(lat_sum, lng_sum, n);
-    let sum_sq: f64 = rows
-        .map(|idx| centre.squared_distance(latitudes[idx], longitudes[idx]))
-        .sum();
-
-    (sum_sq / n as f64).sqrt()
-}
+use crate::utils::helpers::{is_valid_point, validate_mask};
 
 /// Points measured at a time by [`Centre::sum_squared_distances`].
 const DISTANCE_BLOCK: usize = 256;
@@ -124,38 +100,16 @@ impl Centre {
     }
 }
 
-/// Radius of gyration of rows `start..end`; 0 if empty.
-pub fn rog_for_presorted_slices(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    start: usize,
-    end: usize,
-) -> f64 {
-    rog_of_rows(latitudes, longitudes, start..end)
-}
-
-/// [`rog_for_presorted_slices`] for the rows `indices[start..end]`.
-pub fn rog_for_indexed_slice(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    indices: &[usize],
-    start: usize,
-    end: usize,
-) -> f64 {
-    rog_of_rows(latitudes, longitudes, indices[start..end].iter().copied())
-}
-
 /// Rows whose squared distances are computed before they are added up.
 const SQUARES_BLOCK: usize = 1 << 20;
 /// Rows of a block that one task computes.
 const SQUARES_CHUNK: usize = 1 << 14;
 
-/// [`radius_of_gyration_indexed_impl`] without an index: `codes[row]` is the user of `row`, below
+/// Radius of gyration of each user over rows in any order: `codes[row]` is the user of `row`, below
 /// `num_groups`, or `None` for a single user (`num_groups` is then 1). Returns one value per
-/// code, in code order.
+/// code, in code order, and whether that user has any valid point.
 ///
-/// The rows are read in order, twice. Each user's sums are added in row order, so the results are
-/// those of [`radius_of_gyration_indexed_impl`] with each user's indices in row order.
+/// The rows are read in order, twice. Each user's sums are added in row order.
 pub fn radius_of_gyration_grouped_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -223,78 +177,27 @@ pub fn radius_of_gyration_grouped_impl(
         .unzip())
 }
 
-/// Radius of gyration per user, and whether the user has any row.
-///
-/// Coordinates must be finite (see [`crate::utils::helpers::all_finite`]).
-///
-/// # Panics
-///
-/// `ends` is not checked: it must be non-decreasing and within the coordinate columns.
-pub fn radius_of_gyration_presorted_impl(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    ends: &[usize],
-) -> (Vec<f64>, Vec<bool>) {
-    let results: Vec<f64> = (0..ends.len())
-        .into_par_iter()
-        .map(|i| {
-            let rows = user_range(ends, i);
-            rog_for_presorted_slices(latitudes, longitudes, rows.start, rows.end)
-        })
-        .collect();
-    let validity = (0..ends.len())
-        .map(|i| !user_range(ends, i).is_empty())
-        .collect();
-
-    (results, validity)
-}
-
-/// [`radius_of_gyration_presorted_impl`] through `indices`, skipping invalid points.
-///
-/// # Panics
-///
-/// If `valid_rows` does not have one entry per row. `indices` and `ends` are not checked up
-/// front: they must be consistent with the columns.
-pub fn radius_of_gyration_indexed_impl(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    indices: &[usize],
-    ends: &[usize],
-    valid_rows: Option<&[bool]>,
-) -> (Vec<f64>, Vec<bool>) {
-    assert_mask_len(valid_rows, latitudes.len());
-    let mut valid_indices = Vec::new();
-    let mut valid_ranges = Vec::with_capacity(ends.len());
-    let mut validity = Vec::with_capacity(ends.len());
-    for i in 0..ends.len() {
-        let valid_start = valid_indices.len();
-        // A plain push loop: `extend(valid_points(..))` made this function ~13% slower.
-        for &idx in &indices[user_range(ends, i)] {
-            if is_valid_point(latitudes, longitudes, valid_rows, idx) {
-                valid_indices.push(idx);
-            }
-        }
-        let valid_end = valid_indices.len();
-        valid_ranges.push((valid_start, valid_end));
-        validity.push(valid_end > valid_start);
-    }
-
-    let results: Vec<f64> = valid_ranges
-        .par_iter()
-        .map(|&(start, end)| {
-            rog_for_indexed_slice(latitudes, longitudes, &valid_indices, start, end)
-        })
-        .collect();
-
-    (results, validity)
-}
-
 #[cfg(test)]
 mod grouped_tests {
     use super::*;
 
+    /// The radius of one user, every sum added up in row order.
+    fn one_user(latitudes: &[f64], longitudes: &[f64], rows: &[usize]) -> (f64, bool) {
+        if rows.is_empty() {
+            return (0.0, false);
+        }
+        let (lat_sum, lng_sum) = rows.iter().fold((0.0, 0.0), |(lat, lng), &row| {
+            (lat + latitudes[row], lng + longitudes[row])
+        });
+        let centre = Centre::from_sums(lat_sum, lng_sum, rows.len());
+        let total = rows.iter().fold(0.0, |sum, &row| {
+            sum + centre.squared_distance(latitudes[row], longitudes[row])
+        });
+        ((total / rows.len() as f64).sqrt(), true)
+    }
+
     #[test]
-    fn grouped_equals_indexed_bit_for_bit() {
+    fn grouped_equals_a_row_by_row_sum_bit_for_bit() {
         // Users interleaved over more than one block, with rows to skip and a user without any.
         let n = SQUARES_BLOCK + 3 * SQUARES_CHUNK + 7;
         let num_groups = 7;
@@ -314,35 +217,34 @@ mod grouped_tests {
         let mut valid = vec![true; n];
         valid[5] = false;
 
-        let mut indices = Vec::new();
-        let mut ends = Vec::new();
-        for group in 0..num_groups {
-            indices.extend((0..n).filter(|&row| codes[row] == group as u32));
-            ends.push(indices.len());
+        // The rows of each code (all rows for None) with a finite, unmasked point.
+        let users = |codes: Option<&[u32]>, num_groups: usize, mask: Option<&[bool]>| {
+            (0..num_groups)
+                .map(|group| {
+                    let rows: Vec<usize> = (0..n)
+                        .filter(|&row| codes.is_none_or(|codes| codes[row] == group as u32))
+                        .filter(|&row| is_valid_point(&latitudes, &longitudes, mask, row))
+                        .collect();
+                    one_user(&latitudes, &longitudes, &rows)
+                })
+                .unzip::<f64, bool, Vec<f64>, Vec<bool>>()
+        };
+        let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for (codes, num_groups) in [(Some(codes.as_slice()), num_groups), (None, 1)] {
+            for mask in [None, Some(valid.as_slice())] {
+                let expected = users(codes, num_groups, mask);
+                let actual = radius_of_gyration_grouped_impl(
+                    &latitudes,
+                    &longitudes,
+                    codes,
+                    num_groups,
+                    mask,
+                )
+                .unwrap();
+                assert_eq!(bits(&actual.0), bits(&expected.0));
+                assert_eq!(actual.1, expected.1);
+            }
         }
-        for mask in [None, Some(valid.as_slice())] {
-            let expected =
-                radius_of_gyration_indexed_impl(&latitudes, &longitudes, &indices, &ends, mask);
-            let actual = radius_of_gyration_grouped_impl(
-                &latitudes,
-                &longitudes,
-                Some(&codes),
-                num_groups,
-                mask,
-            )
-            .unwrap();
-            let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-            assert_eq!(bits(&actual.0), bits(&expected.0));
-            assert_eq!(actual.1, expected.1);
-        }
-
-        // A single user, without codes.
-        let single: Vec<usize> = (0..n).collect();
-        let expected =
-            radius_of_gyration_indexed_impl(&latitudes, &longitudes, &single, &[n], None);
-        let actual =
-            radius_of_gyration_grouped_impl(&latitudes, &longitudes, None, 1, None).unwrap();
-        assert_eq!(actual, expected);
     }
 
     #[test]

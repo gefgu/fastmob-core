@@ -7,7 +7,7 @@ use rayon::prelude::*;
 
 use crate::utils::grouping;
 use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
-use crate::utils::{validate_coord_ends, validate_coord_ranges, validate_indexed_coord_ends};
+use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 
 /// `(home_lats, home_lngs)`, one entry per user; NaN for users with no usable row.
 type HomeResults = (Vec<f64>, Vec<f64>);
@@ -78,33 +78,8 @@ fn best_location(
         .unwrap_or((f64::NAN, f64::NAN))
 }
 
-pub fn home_location_impl(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    hours: &[f64],
-    ranges: &[(usize, usize)],
-    start_night: f64,
-    end_night: f64,
-) -> Result<HomeResults, String> {
-    validate_coord_ranges(latitudes, longitudes, ranges)?;
-    if hours.len() != latitudes.len() {
-        return Err("hours, latitudes, and longitudes must have the same length".to_string());
-    }
-
-    let inputs = HomeInputs {
-        latitudes,
-        longitudes,
-        hours,
-    };
-    let night = NightWindow::new(start_night, end_night)?;
-    let homes: Vec<(f64, f64)> = ranges
-        .par_iter()
-        .map(|&(start, end)| best_location(&inputs, start..end, &night))
-        .collect();
-    Ok(homes.into_iter().unzip())
-}
-
-/// [`home_location_impl`] for cumulative `ends`.
+/// Home coordinates of each user, given cumulative `ends`: the most visited location at night, or
+/// over the whole day for a user with no night visit.
 pub fn home_location_from_ends_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -175,20 +150,12 @@ mod tests {
     use super::*;
 
     /// The home of a user seen three times at noon at latitude 1 and once at 02:00 at latitude 2,
-    /// from each of the three entry points.
-    fn homes(start_night: f64, end_night: f64) -> [Result<f64, String>; 3] {
+    /// from both entry points.
+    fn homes(start_night: f64, end_night: f64) -> [Result<f64, String>; 2] {
         let lats = [1.0, 1.0, 1.0, 2.0];
         let hours = [12.0, 12.0, 12.0, 2.0];
         let first_lat = |result: Result<HomeResults, String>| result.map(|homes| homes.0[0]);
         [
-            first_lat(home_location_impl(
-                &lats,
-                &lats,
-                &hours,
-                &[(0, 4)],
-                start_night,
-                end_night,
-            )),
             first_lat(home_location_from_ends_impl(
                 &lats,
                 &lats,
@@ -212,9 +179,9 @@ mod tests {
 
     #[test]
     fn a_night_window_wraps_past_midnight_only_if_it_starts_after_it_ends() {
-        assert_eq!(homes(22.0, 7.0), [Ok(2.0), Ok(2.0), Ok(2.0)]);
-        assert_eq!(homes(1.0, 5.0), [Ok(2.0), Ok(2.0), Ok(2.0)]);
-        assert_eq!(homes(12.0, 13.0), [Ok(1.0), Ok(1.0), Ok(1.0)]);
+        assert_eq!(homes(22.0, 7.0), [Ok(2.0), Ok(2.0)]);
+        assert_eq!(homes(1.0, 5.0), [Ok(2.0), Ok(2.0)]);
+        assert_eq!(homes(12.0, 13.0), [Ok(1.0), Ok(1.0)]);
     }
 
     #[test]

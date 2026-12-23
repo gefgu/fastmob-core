@@ -6,23 +6,12 @@
 use rayon::prelude::*;
 use std::time::Instant;
 
-use super::{fill_per_user, flatten_per_user, valid_points};
-use crate::utils::haversine::{adjacent_haversine_distances_into_km, haversine_km};
+use super::{flatten_per_user, valid_points};
+use crate::utils::haversine::haversine_km;
 use crate::utils::helpers::{user_range, validate_mask};
-use crate::utils::{ranges_from_ends, validate_coord_ranges, validate_indexed_coord_ends_u64};
+use crate::utils::validate_indexed_coord_ends_u64;
 
 type JumpLengthsPresortedResult = Result<(Vec<usize>, Vec<usize>, Vec<f64>), String>;
-
-/// Writes the jump lengths in km of rows `start..end` into `out`, one fewer than the rows.
-pub fn write_jump_lengths_presorted_range(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    start: usize,
-    end: usize,
-    out: &mut [f64],
-) {
-    adjacent_haversine_distances_into_km(latitudes, longitudes, start, end, out);
-}
 
 /// Jump lengths in km of the rows `indices[start..end]`, skipping invalid points.
 ///
@@ -57,36 +46,7 @@ pub fn jump_lengths_for_indexed_range(
         .collect()
 }
 
-/// Where each range's jumps go in the flat output.
-fn jump_offsets_for_ranges(ranges: &[(usize, usize)]) -> (Vec<usize>, Vec<usize>) {
-    let mut starts = Vec::with_capacity(ranges.len());
-    let mut ends = Vec::with_capacity(ranges.len());
-    let mut offset = 0usize;
-    for &(start, end) in ranges {
-        starts.push(offset);
-        offset += end.saturating_sub(start).saturating_sub(1);
-        ends.push(offset);
-    }
-    (starts, ends)
-}
-
-/// Jump lengths of every user given cumulative `ends`. Coordinates must be finite.
-pub fn jump_lengths_presorted_impl(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    ends: &[usize],
-) -> JumpLengthsPresortedResult {
-    let ranges = ranges_from_ends(ends)?;
-    validate_coord_ranges(latitudes, longitudes, &ranges)?;
-    let (value_starts, value_ends) = jump_offsets_for_ranges(&ranges);
-    let values = fill_per_user(&value_ends, |i, chunk| {
-        let (start, end) = ranges[i];
-        write_jump_lengths_presorted_range(latitudes, longitudes, start, end, chunk);
-    });
-    Ok((value_starts, value_ends, values))
-}
-
-/// [`jump_lengths_presorted_impl`] through `indices`, skipping invalid points.
+/// Jump lengths of every user, whose rows are read through `indices`, skipping invalid points.
 ///
 /// Set `FASTMOB_PROFILE_JUMP_LENGTHS` to print stage timings.
 pub fn jump_lengths_indexed_impl(

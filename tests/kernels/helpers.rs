@@ -1,9 +1,8 @@
 //! `utils`: validation, user grouping, distances and the local projection.
 
 use fastmob_core::utils::haversine::{
-    adjacent_haversine_distances_km, adjacent_haversine_max_km, adjacent_haversine_sum_km,
-    haversine_km, haversine_m_batch, local_planar_km_params, point_to_segment_distance_km,
-    project_local_planar_km, unproject_local_planar_km,
+    adjacent_haversine_distances_into_km, haversine_km, haversine_m_batch, local_planar_km_params,
+    point_to_segment_distance_km, project_local_planar_km,
 };
 use fastmob_core::utils::*;
 
@@ -15,11 +14,6 @@ fn message<T>(result: Result<T, String>) -> String {
 
 #[test]
 fn coordinate_ranges_must_be_ordered_and_inside_the_columns() {
-    let (lats, lngs) = ([0.0; 3], [0.0; 3]);
-    assert!(validate_coord_ranges(&lats, &lngs, &[(0, 3), (2, 2)]).is_ok());
-    assert!(message(validate_coord_ranges(&lats, &lngs[..2], &[])).contains("same length"));
-    assert!(message(validate_coord_ranges(&lats, &lngs, &[(2, 1)])).contains("less than"));
-    assert!(message(validate_coord_ranges(&lats, &lngs, &[(0, 4)])).contains("bounds"));
     assert!(validate_ranges(3, &[(1, 3)]).is_ok());
     assert!(message(validate_ranges(3, &[(2, 1)])).contains("less than"));
     assert!(message(validate_ranges(3, &[(0, 4)])).contains("bounds"));
@@ -92,9 +86,8 @@ fn median_of_odd_even_and_empty_slices() {
 }
 
 #[test]
-fn unique_indices_and_disjoint_ranges_pass_the_debug_checks() {
+fn unique_indices_pass_the_debug_check() {
     debug_assert_unique_indices(3, &[2, 0]);
-    debug_assert_disjoint_ranges(4, &[(2, 4), (0, 2)]);
 }
 
 #[cfg(debug_assertions)]
@@ -139,24 +132,14 @@ fn haversine_agrees_with_the_formula() {
 fn adjacent_distances_cover_only_the_range() {
     let lats = [10.0, 0.0, 1.0, 3.0, 50.0];
     let lngs = [0.0; 5];
-    close_all(
-        &adjacent_haversine_distances_km(&lats, &lngs, 1, 4),
-        &[KM_PER_DEGREE, 2.0 * KM_PER_DEGREE],
-    );
-    close(
-        adjacent_haversine_sum_km(&lats, &lngs, 1, 4),
-        3.0 * KM_PER_DEGREE,
-    );
-    close(
-        adjacent_haversine_max_km(&lats, &lngs, 1, 4),
-        2.0 * KM_PER_DEGREE,
-    );
-    assert!(adjacent_haversine_distances_km(&lats, &lngs, 2, 3).is_empty());
-    assert_eq!(adjacent_haversine_max_km(&lats, &lngs, 2, 2), 0.0);
+    let mut distances = [0.0; 2];
+    adjacent_haversine_distances_into_km(&lats, &lngs, 1, 4, &mut distances);
+    close_all(&distances, &[KM_PER_DEGREE, 2.0 * KM_PER_DEGREE]);
+    adjacent_haversine_distances_into_km(&lats, &lngs, 2, 3, &mut []);
 }
 
 #[test]
-fn the_local_projection_keeps_short_distances_and_inverts() {
+fn the_local_projection_keeps_short_distances() {
     let lats = [48.000, 48.010, 48.000];
     let lngs = [2.000, 2.000, 2.015];
     let points = project_local_planar_km(&lats, &lngs);
@@ -167,9 +150,7 @@ fn the_local_projection_keeps_short_distances_and_inverts() {
     }
     let (mean, cos) = local_planar_km_params(&lats);
     close(mean, (lats.iter().sum::<f64>() / 3.0).to_radians());
-    let (back_lats, back_lngs) = unproject_local_planar_km(&points, mean, cos);
-    close_all(&back_lats, &lats);
-    close_all(&back_lngs, &lngs);
+    close(cos, mean.cos());
 
     assert!(project_local_planar_km(&[], &[]).is_empty());
     assert_eq!(local_planar_km_params(&[]), (0.0, 1.0));

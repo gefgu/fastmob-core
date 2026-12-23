@@ -33,7 +33,7 @@ pub fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 /// parallel.
 ///
 /// Errors if the four columns differ in length. For distances between consecutive points of one
-/// trajectory, use [`adjacent_haversine_distances_km`].
+/// trajectory, use [`adjacent_haversine_distances_into_km`].
 pub fn haversine_m_batch(
     lat1: &[f64],
     lng1: &[f64],
@@ -64,26 +64,8 @@ pub(crate) fn haversine_radians_km(from: [&[f64]; 2], to: [&[f64]; 2], distances
         .for_each(|distance| *distance *= NUMKONG_TO_GEO_KM);
 }
 
-/// Distances in kilometres between consecutive points of rows `start..end`.
-///
-/// Returns `end - start - 1` values, or none if the range has fewer than two points.
-pub fn adjacent_haversine_distances_km(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    start: usize,
-    end: usize,
-) -> Vec<f64> {
-    if end - start < 2 {
-        return Vec::new();
-    }
-
-    let mut distances = vec![0.0; end - start - 1];
-    adjacent_haversine_distances_into_km(latitudes, longitudes, start, end, &mut distances);
-    distances
-}
-
-/// [`adjacent_haversine_distances_km`] writing into `distances`, which must have length
-/// `end - start - 1`. Does nothing for fewer than two points.
+/// Distances in kilometres between consecutive points of rows `start..end`, written into
+/// `distances`, which must have length `end - start - 1`. Does nothing for fewer than two points.
 ///
 /// Uses NumKong's SIMD Haversine when the `numkong` feature is on, and `geo` otherwise.
 pub fn adjacent_haversine_distances_into_km(
@@ -133,30 +115,6 @@ pub fn adjacent_haversine_distances_into_km(
     }
 }
 
-/// Path length of rows `start..end` in kilometres.
-pub fn adjacent_haversine_sum_km(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    start: usize,
-    end: usize,
-) -> f64 {
-    adjacent_haversine_distances_km(latitudes, longitudes, start, end)
-        .into_iter()
-        .sum()
-}
-
-/// Longest step between consecutive points of rows `start..end`, in kilometres (0 if none).
-pub fn adjacent_haversine_max_km(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    start: usize,
-    end: usize,
-) -> f64 {
-    adjacent_haversine_distances_km(latitudes, longitudes, start, end)
-        .into_iter()
-        .fold(0.0f64, f64::max)
-}
-
 /// Projects points to a flat `(x_km, y_km)` plane (equirectangular, centred on their mean
 /// latitude). `x` grows eastward, `y` northward.
 ///
@@ -204,23 +162,6 @@ pub fn project_local_planar_km_with_params(
             (x, y)
         })
         .collect()
-}
-
-/// Inverse of [`project_local_planar_km_with_params`]: returns `(latitudes, longitudes)` in
-/// degrees. As there, `mean_lat_rad` does not affect the result.
-pub fn unproject_local_planar_km(
-    points: &[(f64, f64)],
-    mean_lat_rad: f64,
-    cos_mean_lat: f64,
-) -> (Vec<f64>, Vec<f64>) {
-    let _ = mean_lat_rad;
-    let mut lats = Vec::with_capacity(points.len());
-    let mut lngs = Vec::with_capacity(points.len());
-    for &(x, y) in points {
-        lats.push((y / EARTH_RADIUS_KM).to_degrees());
-        lngs.push((x / (EARTH_RADIUS_KM * cos_mean_lat)).to_degrees());
-    }
-    (lats, lngs)
 }
 
 /// Distance from `point` to the segment `a`-`b`, all as projected `(x_km, y_km)` pairs.

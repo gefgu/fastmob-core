@@ -7,12 +7,6 @@ use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
 use crate::utils::timestamp::Timestamp;
 use crate::utils::validate_indexed_coord_ends;
 
-/// Squared haversine distance in km².
-pub fn square_displacement_km2(lat0: f64, lng0: f64, lat_t: f64, lng_t: f64) -> f64 {
-    let d = haversine_km(lat0, lng0, lat_t, lng_t);
-    d * d
-}
-
 /// Mean over users of the squared distance in km² from a user's first point to their last point
 /// within `delta_s` seconds of it. 0 if no user has a usable row.
 ///

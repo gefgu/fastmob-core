@@ -12,29 +12,6 @@ use std::ops::Range;
 
 use rayon::prelude::*;
 
-/// Checks that both coordinate columns have the same length and every range lies inside them.
-pub fn validate_coord_ranges(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    ranges: &[(usize, usize)],
-) -> Result<(), String> {
-    if latitudes.len() != longitudes.len() {
-        return Err("latitudes and longitudes must have the same length".to_string());
-    }
-
-    let n = latitudes.len();
-    for &(start, end) in ranges {
-        if start > end {
-            return Err("range start must be less than or equal to range end".to_string());
-        }
-        if end > n {
-            return Err("range end must be within coordinate array bounds".to_string());
-        }
-    }
-
-    Ok(())
-}
-
 /// Checks that every `(start, end)` range is ordered and lies within `n` rows.
 pub fn validate_ranges(n: usize, ranges: &[(usize, usize)]) -> Result<(), String> {
     for &(start, end) in ranges {
@@ -368,13 +345,6 @@ fn assert_disjoint_ranges(n: usize, ranges: &[(usize, usize)]) {
             start >= pair[0].1,
             "range ({start}, {end}) overlaps a previous range"
         );
-    }
-}
-
-/// Debug-build check that per-user ranges are in bounds and do not overlap.
-pub fn debug_assert_disjoint_ranges(n: usize, ranges: &[(usize, usize)]) {
-    if cfg!(debug_assertions) {
-        assert_disjoint_ranges(n, ranges);
     }
 }
 

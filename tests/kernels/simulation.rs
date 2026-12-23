@@ -48,37 +48,6 @@ fn in_pool<T: Send>(threads: usize, f: impl FnOnce() -> T + Send) -> T {
 }
 
 #[test]
-fn waiting_times_follow_the_truncated_power_law() {
-    let (xmin, alpha, lambda) = (0.5, 1.8, 0.2);
-    let n = 100_000;
-    let samples = model_truncated_power_law_samples(xmin, alpha, lambda, n, 3);
-    assert_eq!(
-        samples,
-        model_truncated_power_law_samples(xmin, alpha, lambda, n, 3)
-    );
-    assert!(samples.iter().all(|&x| x >= xmin));
-    // Integral of the density up to `end`, by the midpoint rule.
-    let mass = |end: f64| -> f64 {
-        let steps = 200_000;
-        let width = (end - xmin) / f64::from(steps);
-        (0..steps)
-            .map(|i| {
-                let x = xmin + (f64::from(i) + 0.5) * width;
-                x.powf(-alpha) * (-lambda * x).exp() * width
-            })
-            .sum()
-    };
-    let total = mass(200.0);
-    for point in [0.7, 1.0, 2.0, 5.0, 15.0] {
-        let below = samples.iter().filter(|&&x| x <= point).count() as f64 / n as f64;
-        assert!(
-            (below - mass(point) / total).abs() < 0.01,
-            "at {point}: {below}"
-        );
-    }
-}
-
-#[test]
 fn choices_follow_their_weights() {
     let mut rng = rng(2);
     let n = 60_000;

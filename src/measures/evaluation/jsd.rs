@@ -54,41 +54,6 @@ pub fn jensen_shannon_divergence_impl(
     Ok(0.5 * (left + right))
 }
 
-/// Mean Jensen-Shannon divergence over the columns (time bins) of two `[category][time_bin]`
-/// matrices.
-///
-/// NaN counts as zero. Columns that are all zero in both matrices are left out of the mean, so
-/// that hours without activity do not dilute it.
-///
-/// # Panics
-///
-/// If the rows of a matrix have different lengths.
-pub fn time_bin_matrix_jsd_impl(matrix1: &[Vec<f64>], matrix2: &[Vec<f64>]) -> Result<f64, String> {
-    if matrix1.len() != matrix2.len() {
-        return Err("matrix1/matrix2 must have the same number of category rows".to_string());
-    }
-    let bins = matrix1.first().map_or(0, Vec::len);
-    if matrix2.first().map_or(0, Vec::len) != bins {
-        return Err("Number of time bins must match".to_string());
-    }
-
-    let nan_to_zero = |value: f64| if value.is_nan() { 0.0 } else { value };
-    let mut values = Vec::new();
-    for column in 0..bins {
-        let left: Vec<f64> = matrix1.iter().map(|row| nan_to_zero(row[column])).collect();
-        let right: Vec<f64> = matrix2.iter().map(|row| nan_to_zero(row[column])).collect();
-        if left.iter().sum::<f64>() == 0.0 && right.iter().sum::<f64>() == 0.0 {
-            continue;
-        }
-        values.push(jensen_shannon_divergence_impl(&left, &right)?);
-    }
-
-    if values.is_empty() {
-        return Ok(0.0);
-    }
-    Ok(values.iter().sum::<f64>() / values.len() as f64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,29 +96,5 @@ mod tests {
     #[test]
     fn mismatched_lengths_are_rejected() {
         assert!(jensen_shannon_divergence_impl(&[1.0], &[1.0, 2.0]).is_err());
-    }
-
-    #[test]
-    fn time_bin_matrix_averages_over_non_empty_columns_only() {
-        // Column 1 is empty on both sides and must not dilute the mean.
-        let a = vec![vec![1.0, 0.0], vec![0.0, 0.0]];
-        let b = vec![vec![0.0, 0.0], vec![1.0, 0.0]];
-        let value = time_bin_matrix_jsd_impl(&a, &b).unwrap();
-        assert!((value - 2.0f64.ln()).abs() < 1e-12, "got {value}");
-    }
-
-    #[test]
-    fn time_bin_matrix_with_no_activity_is_zero() {
-        let a = vec![vec![0.0, 0.0]];
-        assert_eq!(time_bin_matrix_jsd_impl(&a, &a).unwrap(), 0.0);
-    }
-
-    #[test]
-    fn time_bin_matrix_rejects_shape_mismatches() {
-        let a = vec![vec![1.0, 0.0]];
-        let b = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
-        assert!(time_bin_matrix_jsd_impl(&a, &b).is_err());
-        let c = vec![vec![1.0]];
-        assert!(time_bin_matrix_jsd_impl(&a, &c).is_err());
     }
 }

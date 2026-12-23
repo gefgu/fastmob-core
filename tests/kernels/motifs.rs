@@ -46,29 +46,6 @@ fn motif(nodes: usize, edges: &[(usize, usize)]) -> i64 {
     ((nodes as i64) << 36) | best
 }
 
-#[test]
-fn the_canonical_form_ignores_the_labels_of_the_places_away_from_home() {
-    let graphs: [(usize, &[(usize, usize)]); 4] = [
-        (1, &[]),
-        (2, &[(0, 1), (1, 0)]),
-        (4, &[(0, 3), (3, 1), (1, 0), (0, 2), (2, 0)]),
-        (6, &[(0, 5), (5, 4), (4, 3), (3, 2), (2, 1), (1, 0)]),
-    ];
-    for (nodes, edges) in graphs {
-        let list: Vec<(u32, u32)> = edges.iter().map(|&(a, b)| (a as u32, b as u32)).collect();
-        assert_eq!(
-            canonical_adjacency_form(nodes as u32, list.clone()),
-            Ok(motif(nodes, edges))
-        );
-        assert_eq!(
-            canonical_adjacency_form_internal(nodes, &list),
-            Ok(motif(nodes, edges))
-        );
-    }
-    assert_eq!(canonical_adjacency_form(0, Vec::new()), Ok(0));
-    assert!(canonical_adjacency_form(7, Vec::new()).is_err());
-}
-
 /// Visits as `(location, start hour, end hour)`, hours counted from the epoch.
 struct Visits {
     locations: Vec<u32>,
@@ -126,22 +103,6 @@ fn run(v: &Visits, ends: &[usize], options: DailyMotifOptions) -> Motifs {
     assert_eq!(presorted, indexed);
     assert_eq!(presorted, joined);
     assert_eq!(presorted, joined_indexed);
-    if options == DailyMotifOptions::default() {
-        let plain = compute_daily_motifs_presorted(l, p, s, e, durations, ends, HOME).unwrap();
-        assert_eq!(plain, presorted);
-        let plain =
-            compute_daily_motifs_indexed(l, p, s, e, durations, &indices, ends, HOME).unwrap();
-        assert_eq!(plain, presorted);
-        let plain =
-            compute_daily_motifs_presorted_joined(l, s, e, durations, ends, HOME, &lookup, HOME)
-                .unwrap();
-        assert_eq!(plain, presorted);
-        let plain = compute_daily_motifs_indexed_joined(
-            l, s, e, durations, &indices, ends, HOME, &lookup, HOME,
-        )
-        .unwrap();
-        assert_eq!(plain, presorted);
-    }
     presorted
 }
 
@@ -220,13 +181,22 @@ fn the_primary_home_is_where_the_nights_are_spent() {
 fn motif_columns_and_ends_are_checked() {
     let v = visits(&[(0, 0, 1), (1, 2, 3)]);
     let (l, p, s, e) = (&v.locations, &v.purposes, &v.starts, &v.ends);
-    assert!(compute_daily_motifs_presorted(l, &p[..1], s, e, None, &[2], HOME).is_err());
-    assert!(compute_daily_motifs_presorted(l, p, &s[..1], e, None, &[2], HOME).is_err());
-    assert!(compute_daily_motifs_presorted(l, p, s, &e[..1], None, &[2], HOME).is_err());
-    assert!(compute_daily_motifs_presorted(l, p, s, e, Some(&[1.0]), &[2], HOME).is_err());
-    assert!(compute_daily_motifs_presorted(l, p, s, e, None, &[3], HOME).is_err());
-    assert!(compute_daily_motifs_presorted(l, p, s, e, None, &[2, 1], HOME).is_err());
-    assert!(compute_daily_motifs_indexed(l, p, s, e, None, &[0, 2], &[2], HOME).is_err());
+    let fails = |p: &[u16], s: &[i64], e: &[i64], durations: Option<&[f64]>, ends: &[usize]| {
+        let options = DailyMotifOptions::default();
+        compute_daily_motifs_presorted_with_options(l, p, s, e, durations, ends, HOME, options)
+            .is_err()
+    };
+    assert!(fails(&p[..1], s, e, None, &[2]));
+    assert!(fails(p, &s[..1], e, None, &[2]));
+    assert!(fails(p, s, &e[..1], None, &[2]));
+    assert!(fails(p, s, e, Some(&[1.0]), &[2]));
+    assert!(fails(p, s, e, None, &[3]));
+    assert!(fails(p, s, e, None, &[2, 1]));
+    let options = DailyMotifOptions::default();
+    assert!(
+        compute_daily_motifs_indexed_with_options(l, p, s, e, None, &[0, 2], &[2], HOME, options)
+            .is_err()
+    );
 }
 
 #[test]
@@ -240,18 +210,13 @@ fn k_radius_uses_the_k_most_visited_locations() {
     let top_two = (3.0 * 0.8f64.powi(2) + 2.0 * 1.2f64.powi(2)) / 5.0;
     let expected = [0.0, top_two.sqrt() * KM_PER_DEGREE];
     for (k, want) in [1, 2].into_iter().zip(expected) {
-        let ranges = k_radius_of_gyration_impl(&lats, &lngs, &times, &[(0, 8), (8, 8)], k).unwrap();
-        close_all(&ranges, &[want, 0.0]);
-        let ends = k_radius_of_gyration_from_ends_impl(&lats, &lngs, &times, &[8], k).unwrap();
-        close(ends[0], want);
+        let ends = k_radius_of_gyration_from_ends_impl(&lats, &lngs, &times, &[8, 8], k).unwrap();
+        close_all(&ends, &[want, 0.0]);
         let indices: Vec<usize> = (0..8).rev().collect();
         let indexed =
             k_radius_of_gyration_indexed_impl(&lats, &lngs, &times, &indices, &[8], k, None)
                 .unwrap();
         close(indexed[0], want);
-        let coords = vec![(6.0, 0.0), (0.0, 0.0), (2.0, 0.0)];
-        let direct = k_radius_of_gyration_km(coords, vec![1, 3, 2], k).unwrap();
-        close(direct, want);
     }
     // Masked and non-finite rows are not counted.
     let mask = [false, true, true, false, true, true, true, false];
@@ -260,7 +225,5 @@ fn k_radius_uses_the_k_most_visited_locations() {
         k_radius_of_gyration_indexed_impl(&lats, &lngs, &times, &indices, &[8], 1, Some(&mask))
             .unwrap();
     assert_eq!(masked, [0.0]);
-    assert_eq!(k_radius_of_gyration_km(Vec::new(), Vec::new(), 3), Ok(0.0));
-    assert!(k_radius_of_gyration_km(vec![(0.0, 0.0)], Vec::new(), 1).is_err());
-    assert!(k_radius_of_gyration_impl(&lats, &lngs, &times[..2], &[(0, 8)], 1).is_err());
+    assert!(k_radius_of_gyration_from_ends_impl(&lats, &lngs, &times[..2], &[8], 1).is_err());
 }

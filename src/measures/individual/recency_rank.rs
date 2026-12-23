@@ -9,27 +9,7 @@ use crate::utils::grouping;
 use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
 use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 
-type RecencyRankData = (Vec<f64>, Vec<f64>, Vec<usize>, Vec<usize>);
 type RecencyRankValuesData = (Vec<f64>, Vec<f64>, Vec<u64>, Vec<usize>);
-
-/// Locations by recency for indexed input, as `(lats, lngs, user_starts, user_ends)`.
-pub fn recency_rank_indexed_impl(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    indices: &[usize],
-    ends: &[usize],
-    valid_rows: Option<&[bool]>,
-) -> Result<RecencyRankData, String> {
-    let per_user = recency_rank_locs_for_indexed(latitudes, longitudes, indices, ends, valid_rows)?;
-    let (starts, ends) = grouping::column_bounds(&per_user);
-
-    Ok((
-        grouping::column(&per_user, |_, _, loc| loc.0),
-        grouping::column(&per_user, |_, _, loc| loc.1),
-        starts,
-        ends,
-    ))
-}
 
 /// Each distinct location once, in the order it first comes up in `rows_latest_first`.
 fn distinct_locations(

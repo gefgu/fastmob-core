@@ -554,25 +554,6 @@ impl<'a> Corridor<'a> {
     }
 }
 
-/// The farthest index whose segment from `coords[start]` keeps every point between them within
-/// `tolerance` (see the module docs). Returns `start` if it is the last index.
-pub fn farthest_feasible_index(coords: &[(f64, f64)], start: usize, tolerance: f64) -> usize {
-    if start.saturating_add(1) >= coords.len() {
-        return start;
-    }
-    // Only as many points are indexed as the walk turns out to need.
-    let mut len = LEAF * FAN;
-    loop {
-        let stop = start.saturating_add(len).min(coords.len());
-        let mut corridor = Corridor::new(&coords[start..stop], tolerance);
-        let closed = corridor.walk(0, stop - start - 1, true);
-        if closed || stop == coords.len() {
-            return start + corridor.last_accepted(0);
-        }
-        len = len.saturating_mul(FAN);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use rand::{Rng, SeedableRng};
@@ -655,8 +636,6 @@ mod tests {
 
                 let farthest = expected[expected.len() - 1];
                 assert_eq!(corridor.farthest(start), farthest, "{context}");
-                let public = farthest_feasible_index(&coords, start, tolerance);
-                assert_eq!(public, farthest, "{context}");
 
                 let limit = rng.gen_range(start + 1..=farthest);
                 let best = expected
@@ -682,14 +661,14 @@ mod tests {
             (2.0, 2.0),
             (1e7, 3.0),
         ];
-        assert_eq!(farthest_feasible_index(&coords, 0, 1.0), 3);
+        assert_eq!(Corridor::new(&coords, 1.0).farthest(0), 3);
     }
 
     #[test]
     fn a_point_that_is_not_a_number_is_passed_over() {
         let mut coords: Vec<(f64, f64)> = (0..100).map(|i| (f64::from(i), 0.0)).collect();
         coords[40] = (f64::NAN, 0.0);
-        assert_eq!(farthest_feasible_index(&coords, 0, 0.5), 99);
+        assert_eq!(Corridor::new(&coords, 0.5).farthest(0), 99);
     }
 
     #[test]
@@ -704,7 +683,6 @@ mod tests {
         coords[1] = (10.0, 0.499);
         coords[2] = (10.0, -0.499);
         coords[100] = (500.0, f64::NAN);
-        assert_eq!(farthest_feasible_index(&coords, 0, 0.5), 199);
         assert_eq!(Corridor::new(&coords, 0.5).farthest(0), 199);
     }
 
@@ -729,7 +707,7 @@ mod tests {
     fn the_next_point_is_reachable_whatever_the_tolerance() {
         let coords = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)];
         for tolerance in [-1.0, 0.0, f64::NAN] {
-            assert!(farthest_feasible_index(&coords, 0, tolerance) >= 1);
+            assert!(Corridor::new(&coords, tolerance).farthest(0) >= 1);
         }
     }
 }

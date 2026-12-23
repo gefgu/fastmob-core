@@ -1,10 +1,9 @@
 //! Distances between two trajectories, checked by trying every matching.
 
-use fastmob_core::models::distance::model_distance_matrix_impl;
 use fastmob_core::trajectory::distance::*;
 use rand::Rng;
 
-use crate::common::{close, close_all, distance_km, rng};
+use crate::common::{close, distance_km, rng};
 
 type Point = (f64, f64);
 
@@ -102,19 +101,4 @@ fn sequences_must_be_well_formed_and_non_empty() {
     }
     assert!(lcss_similarity_impl(&none, &none, &one, &one, 1.0).is_err());
     assert!(lcss_similarity_impl(&one, &one, &one, &one, -1.0).is_err());
-}
-
-#[test]
-fn the_distance_matrix_is_row_major_with_a_zero_diagonal() {
-    let points = [(0.0, 0.0), (1.0, 0.0), (0.0, 2.0)];
-    let (lats, lngs): (Vec<f64>, Vec<f64>) = points.iter().copied().unzip();
-    let expected: Vec<f64> = points
-        .iter()
-        .flat_map(|&a| points.iter().map(move |&b| distance_km(a, b)))
-        .collect();
-    close_all(
-        &model_distance_matrix_impl(&lats, &lngs).unwrap(),
-        &expected,
-    );
-    assert!(model_distance_matrix_impl(&lats, &lngs[..2]).is_err());
 }

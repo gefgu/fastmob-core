@@ -1,8 +1,7 @@
-//! Stay detection (both variants) and clustering.
+//! Stay detection and clustering.
 
 use fastmob_core::preprocessing::clustering::*;
 use fastmob_core::preprocessing::stay_locations::*;
-use fastmob_core::preprocessing::stay_locations_rs::detect_stay_locations_batch_impl_rs;
 use rand::Rng;
 
 use crate::common::rng;
@@ -120,39 +119,6 @@ fn indexed_stays_skip_unusable_rows_and_report_the_user() {
     );
     assert_eq!(result.4, [1, 1, 1]);
     assert_eq!(sub_cmp_std(&[5.0, 1.0], &[1.0, 1.0], 3.0), [true, false]);
-}
-
-#[test]
-fn the_rs_variant_also_closes_the_stay_at_the_last_point() {
-    let run = |points: &[(f64, f64)], minutes, min_speed| {
-        let (lats, lngs, times) = track(points);
-        summary(&detect_stay_locations_batch_impl_rs(
-            &lats,
-            &lngs,
-            &times,
-            &[(0, points.len()), (0, 0)],
-            0.5,
-            minutes,
-            720.0,
-            min_speed,
-        ))
-    };
-    assert_eq!(
-        run(&DAY, 20.0, OFF),
-        [(0.0, 0.0, 30.0), (1.0, 30.0, 70.0), (2.0, 70.0, 100.0)]
-    );
-    assert_eq!(run(&DAY[..4], 15.0, 1.0), [(0.0, 0.0, 20.0)]);
-    // Durations must be strictly longer than the minimum.
-    assert!(run(&DAY[..4], 30.0, OFF).is_empty());
-    let gap = [
-        (0.0, 0.0),
-        (0.0, 800.0),
-        (0.0, 815.0),
-        (1.0, 840.0),
-        (1.0, 850.0),
-    ];
-    assert_eq!(run(&gap, 20.0, OFF), [(0.0, 800.0, 840.0)]);
-    assert!(run(&[(0.0, 0.0)], 20.0, OFF).is_empty());
 }
 
 /// `true` if two labelings split the items the same way.

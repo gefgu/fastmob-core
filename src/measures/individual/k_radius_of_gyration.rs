@@ -2,14 +2,13 @@
 //! each weighted by its visits (Pappalardo et al., 2015).
 
 use crate::utils::timestamp::Timestamp;
-use std::cmp::Reverse;
 
 use geo::{Distance, Haversine, Point};
 use rayon::prelude::*;
 
 use crate::utils::grouping;
 use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
-use crate::utils::{validate_coord_ends, validate_coord_ranges, validate_indexed_coord_ends};
+use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 
 /// A distinct coordinate pair visited by a user.
 struct Location {
@@ -125,23 +124,6 @@ fn validate_timestamps<T: Timestamp>(timestamps: &[T], rows: usize) -> Result<()
     Ok(())
 }
 
-/// k-radius of gyration in km of one user, given their distinct locations as `(lat, lng)` and
-/// the visit count of each. Ties between equal counts are broken arbitrarily.
-pub fn k_radius_of_gyration_km(
-    coords: Vec<(f64, f64)>,
-    visit_counts: Vec<u64>,
-    k: usize,
-) -> Result<f64, String> {
-    validate_k(k)?;
-    if coords.len() != visit_counts.len() {
-        return Err("coords and visit_counts must have the same length".to_string());
-    }
-
-    let mut pairs: Vec<((f64, f64), u64)> = coords.into_iter().zip(visit_counts).collect();
-    pairs.sort_unstable_by_key(|pair| Reverse(pair.1));
-    Ok(weighted_radius_km(&pairs[..k.min(pairs.len())]))
-}
-
 /// k-radius of gyration per user through `indices`. Rows that are null or have a non-finite
 /// coordinate or timestamp are skipped.
 pub fn k_radius_of_gyration_indexed_impl<T: Timestamp>(
@@ -170,25 +152,7 @@ pub fn k_radius_of_gyration_indexed_impl<T: Timestamp>(
         .collect())
 }
 
-/// k-radius of gyration of each `(start, end)` range. Values must be finite.
-pub fn k_radius_of_gyration_impl<T: Timestamp>(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    timestamps: &[T],
-    ranges: &[(usize, usize)],
-    k: usize,
-) -> Result<Vec<f64>, String> {
-    validate_k(k)?;
-    validate_coord_ranges(latitudes, longitudes, ranges)?;
-    validate_timestamps(timestamps, latitudes.len())?;
-
-    Ok(ranges
-        .par_iter()
-        .map(|&(start, end)| k_radius_of_rows(latitudes, longitudes, timestamps, start..end, k))
-        .collect())
-}
-
-/// [`k_radius_of_gyration_impl`] for cumulative `ends`.
+/// k-radius of gyration of each user, given cumulative `ends`. Values must be finite.
 pub fn k_radius_of_gyration_from_ends_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -213,8 +177,6 @@ mod tests {
     #[test]
     fn k_of_zero_is_an_error_in_every_entry_point() {
         let x = [1.0, 2.0];
-        assert!(k_radius_of_gyration_km(vec![(1.0, 1.0)], vec![1], 0).is_err());
-        assert!(k_radius_of_gyration_impl(&x, &x, &x, &[(0, 2)], 0).is_err());
         assert!(k_radius_of_gyration_from_ends_impl(&x, &x, &x, &[2], 0).is_err());
         assert!(k_radius_of_gyration_indexed_impl(&x, &x, &x, &[0, 1], &[2], 0, None).is_err());
         assert!(k_radius_of_gyration_from_ends_impl(&x, &x, &x, &[2], 1).is_ok());

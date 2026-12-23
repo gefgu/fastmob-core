@@ -11,10 +11,11 @@ use fastmob_core::measures::individual::radius_of_gyration::*;
 use fastmob_core::measures::individual::recency_rank::*;
 use fastmob_core::measures::individual::spatial_counts::*;
 use fastmob_core::measures::individual::total_distance::*;
+use fastmob_core::measures::individual::try_presorted::*;
 use fastmob_core::measures::individual::uncorrelated_entropy::*;
 use fastmob_core::measures::individual::waiting_times::*;
 
-use crate::common::{Trips, close, close_all, distance_km};
+use crate::common::{Trips, close_all, distance_km};
 
 type Point = (f64, f64);
 
@@ -73,6 +74,22 @@ fn data() -> (Trips, Trips) {
     (Trips::random(), Trips::presorted())
 }
 
+/// The user of every row.
+fn codes(trips: &Trips) -> Vec<u32> {
+    let mut codes = vec![0; trips.lats.len()];
+    for user in 0..trips.users() {
+        for &row in trips.rows(user) {
+            codes[row] = user as u32;
+        }
+    }
+    codes
+}
+
+/// The timestamps in milliseconds, as the kernels that check their rows take them.
+fn millis(trips: &Trips) -> Vec<i64> {
+    trips.times.iter().map(|&t| (t * 1e3) as i64).collect()
+}
+
 /// Splits `values` at cumulative `ends`.
 fn split<T: Clone>(values: &[T], ends: &[usize]) -> Vec<Vec<T>> {
     let mut start = 0;
@@ -88,13 +105,14 @@ fn split<T: Clone>(values: &[T], ends: &[usize]) -> Vec<Vec<T>> {
 #[test]
 fn radius_of_gyration_is_the_rms_distance_from_the_centroid() {
     let (raw, sorted) = data();
-    let (values, has_points) = radius_of_gyration_indexed_impl(
+    let (values, has_points) = radius_of_gyration_grouped_impl(
         &raw.lats,
         &raw.lngs,
-        &raw.indices,
-        &raw.ends,
+        Some(&codes(&raw)),
+        raw.users(),
         Some(&raw.valid),
-    );
+    )
+    .unwrap();
     let expected: Vec<f64> = (0..raw.users())
         .map(|u| gyration(&raw, &raw.usable(u)))
         .collect();
@@ -105,19 +123,14 @@ fn radius_of_gyration_is_the_rms_distance_from_the_centroid() {
     assert_eq!(has_points, expected);
 
     let (values, has_points) =
-        radius_of_gyration_presorted_impl(&sorted.lats, &sorted.lngs, &sorted.ends);
+        radius_of_gyration_try_presorted_impl(&sorted.lats, &sorted.lngs, &sorted.ends)
+            .unwrap()
+            .unwrap();
     let expected: Vec<f64> = (0..sorted.users())
         .map(|u| gyration(&sorted, sorted.rows(u)))
         .collect();
     close_all(&values, &expected);
     assert_eq!(has_points, [false, true, true, true, true, true, true]);
-
-    let (lats, lngs) = (&sorted.lats, &sorted.lngs);
-    close(rog_for_presorted_slices(lats, lngs, 6, 46), expected[4]);
-    close(
-        rog_for_indexed_slice(lats, lngs, &sorted.indices, 6, 46),
-        expected[4],
-    );
 }
 
 #[test]
@@ -143,7 +156,9 @@ fn jump_lengths_are_the_steps_between_usable_points() {
     close_all(&range, &raw.steps(&raw.usable(4)));
 
     let (_, value_ends, values) =
-        jump_lengths_presorted_impl(&sorted.lats, &sorted.lngs, &sorted.ends).unwrap();
+        jump_lengths_try_presorted_impl(&sorted.lats, &sorted.lngs, &millis(&sorted), &sorted.ends)
+            .unwrap()
+            .unwrap();
     for (user, jumps) in split(&values, &value_ends).iter().enumerate() {
         close_all(jumps, &sorted.steps(sorted.rows(user)));
     }
@@ -189,19 +204,11 @@ fn total_and_maximum_distance_summarise_the_steps() {
     let sums: Vec<f64> = steps.iter().map(|s| s.iter().sum()).collect();
     let maxima: Vec<f64> = steps.iter().map(|s| longest(s)).collect();
     let (lats, lngs, ends) = (&sorted.lats, &sorted.lngs, &sorted.ends);
-    close_all(
-        &total_distance_presorted_impl(lats, lngs, ends).unwrap(),
-        &sums,
-    );
-    close_all(
-        &total_distance_impl(lats, lngs, &sorted.ranges()).unwrap(),
-        &sums,
-    );
-    close_all(&maximum_distance_impl(lats, lngs, ends).unwrap(), &maxima);
-    close_all(
-        &maximum_distance_ranges_impl(lats, lngs, &sorted.ranges()).unwrap(),
-        &maxima,
-    );
+    let times = millis(&sorted);
+    let total = total_distance_try_presorted_impl(lats, lngs, &times, ends).unwrap();
+    close_all(&total.unwrap(), &sums);
+    let maximum = maximum_distance_try_presorted_impl(lats, lngs, &times, ends).unwrap();
+    close_all(&maximum.unwrap(), &maxima);
 }
 
 #[test]
@@ -241,9 +248,6 @@ fn max_distance_from_home_is_the_farthest_point() {
         .map(|u| farthest(&sorted, sorted.rows(u).to_vec()))
         .collect();
     let (lats, lngs) = (&sorted.lats, &sorted.lngs);
-    let ranges =
-        max_distance_from_point_impl(&home_lats, &home_lngs, lats, lngs, &sorted.ranges()).unwrap();
-    close_all(&ranges, &expected);
     let ends = max_distance_from_point_from_ends_impl(
         &home_lats,
         &home_lngs,
@@ -272,9 +276,8 @@ fn max_distance_from_home_is_the_farthest_point() {
 fn max_distance_from_home_needs_one_home_per_user() {
     let one = [0.0];
     let two = [0.0, 0.0];
-    assert!(max_distance_from_point_impl(&one, &two, &one, &one, &[(0, 1)]).is_err());
-    assert!(max_distance_from_point_impl(&two, &two, &one, &one, &[(0, 1)]).is_err());
-    assert!(max_distance_from_point_impl(&one, &one, &two, &one, &[(0, 1)]).is_err());
+    assert!(max_distance_from_point_from_ends_impl(&one, &two, &one, &one, &[1], None).is_err());
+    assert!(max_distance_from_point_from_ends_impl(&one, &one, &two, &one, &[1], None).is_err());
     assert!(max_distance_from_point_from_ends_impl(&two, &two, &one, &one, &[1], None).is_err());
     assert!(
         max_distance_from_point_indexed_impl(&two, &two, &one, &one, &[0], &[1], None).is_err()
@@ -374,18 +377,6 @@ fn location_frequency_counts_and_orders_each_users_locations() {
                 .unwrap();
             assert_eq!(locs.concat().len(), flat.len());
         } else {
-            let data = location_frequency_indexed_impl(la, ln, indices, ends, mask).unwrap();
-            assert_eq!((&data.0, &data.1), (&lats, &lngs));
-            assert_eq!(data.2, flat.iter().map(|x| x.2).collect::<Vec<_>>());
-            let same = location_frequency_indexed_with_row_validity_impl(
-                la,
-                ln,
-                indices,
-                ends,
-                finite_and_valid,
-            )
-            .unwrap();
-            assert_eq!(same, data);
             let result = location_frequency_indexed_values_with_row_validity_impl(
                 la,
                 ln,
@@ -428,10 +419,6 @@ fn recency_rank_lists_distinct_locations_latest_first() {
         let result = if presorted {
             recency_rank_presorted_impl(la, ln, &trips.ends, mask).unwrap()
         } else {
-            let grouped =
-                recency_rank_indexed_impl(la, ln, &trips.indices, &trips.ends, mask).unwrap();
-            assert_eq!((&grouped.0, &grouped.1), (&lats, &lngs));
-            assert_eq!(grouped.3.last(), Some(&lats.len()));
             recency_rank_indexed_values_impl(la, ln, &trips.indices, &trips.ends, mask).unwrap()
         };
         assert_eq!(result, (lats, lngs, ranks, users));
@@ -442,18 +429,17 @@ fn recency_rank_lists_distinct_locations_latest_first() {
 fn visits_and_locations_are_counted_per_user() {
     let (raw, sorted) = data();
     let n = raw.lats.len();
-    let visits =
-        number_of_visits_indexed_impl(n, &raw.indices, &raw.ends, Some(&raw.valid)).unwrap();
+    let users = codes(&raw);
+    let visits = number_of_visits_grouped_impl(&users, raw.users(), Some(&raw.valid)).unwrap();
     let expected: Vec<u64> = (0..raw.users())
         .map(|u| raw.rows(u).iter().filter(|&&i| raw.valid[i]).count() as u64)
         .collect();
     assert_eq!(visits, expected);
     let all: Vec<u64> = (0..raw.users()).map(|u| raw.rows(u).len() as u64).collect();
     assert_eq!(
-        number_of_visits_indexed_impl(n, &raw.indices, &raw.ends, None).unwrap(),
+        number_of_visits_grouped_impl(&users, raw.users(), None).unwrap(),
         all
     );
-    assert_eq!(number_of_visits_impl(n, &sorted.ranges()).unwrap(), all);
     assert_eq!(number_of_visits_from_ends_impl(n, &raw.ends).unwrap(), all);
 
     let distinct = |trips: &Trips, rows: &[usize]| frequencies(trips, rows).len() as u64;
@@ -473,10 +459,6 @@ fn visits_and_locations_are_counted_per_user() {
         .map(|u| distinct(&sorted, sorted.rows(u)))
         .collect();
     let (lats, lngs) = (&sorted.lats, &sorted.lngs);
-    assert_eq!(
-        number_of_locations_impl(lats, lngs, &sorted.ranges()).unwrap(),
-        expected
-    );
     assert_eq!(
         number_of_locations_from_ends_impl(lats, lngs, &sorted.ends).unwrap(),
         expected
@@ -538,9 +520,6 @@ fn waiting_times_are_the_gaps_between_timed_rows() {
         waiting_times_flat_impl(&sorted.times, &sorted.ends).unwrap(),
         expected.concat()
     );
-    let owned = waiting_times_seconds(sorted.times.clone(), sorted.ends.clone()).unwrap();
-    assert_eq!(owned.2, expected.concat());
-    assert_eq!(waiting_times_for_range(&[1.0, 4.0, 9.0], 0, 3), [3.0, 5.0]);
     assert_eq!(
         waiting_times_for_indexed_range(&[9.0, 4.0, 1.0], &[2, 1, 0], 1, 3),
         [5.0]

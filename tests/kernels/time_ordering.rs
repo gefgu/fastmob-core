@@ -118,10 +118,6 @@ fn run_boundaries_split_at_every_change() {
     );
     assert_eq!(run_boundaries::<i64>(&[]), (Vec::new(), Vec::new()));
     assert_eq!(run_boundaries_i64(&[]), (Vec::new(), Vec::new()));
-    assert_eq!(
-        presorted_ranges_for_u32_codes(&[1, 1, 0]),
-        (vec![0, 2], vec![2, 3])
-    );
     // Long enough for several chunks, with runs of many lengths.
     let mut rng = rng(9);
     let mut values = Vec::new();
@@ -137,14 +133,6 @@ fn run_boundaries_split_at_every_change() {
     let mut ends = starts[1..].to_vec();
     ends.push(values.len() as u64);
     assert!(run_boundaries_i64(&values) == (starts, ends));
-}
-
-#[test]
-fn a_value_in_two_runs_means_the_column_is_not_grouped() {
-    let grouped = [3, 3, 1, 1];
-    let split = [3, 1, 3];
-    assert!(runs_are_grouped(&grouped, &run_boundaries(&grouped).0));
-    assert!(!runs_are_grouped(&split, &run_boundaries(&split).0));
 }
 
 #[test]

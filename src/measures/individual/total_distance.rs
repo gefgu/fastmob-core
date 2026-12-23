@@ -3,54 +3,11 @@
 use rayon::prelude::*;
 
 use super::valid_points;
-use crate::utils::haversine::{adjacent_haversine_sum_km, haversine_km};
+use crate::utils::haversine::haversine_km;
 use crate::utils::helpers::{user_range, validate_mask};
-use crate::utils::{validate_coord_ends, validate_coord_ranges, validate_indexed_coord_ends};
+use crate::utils::validate_indexed_coord_ends;
 
-/// Distance travelled in km within each `(start, end)` range; 0 for fewer than two points.
-pub fn total_distance_impl(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    ranges: &[(usize, usize)],
-) -> Result<Vec<f64>, String> {
-    validate_coord_ranges(latitudes, longitudes, ranges)?;
-
-    let results: Vec<f64> = ranges
-        .par_iter()
-        .map(|&(start, end)| {
-            if end - start < 2 {
-                return 0.0;
-            }
-            adjacent_haversine_sum_km(latitudes, longitudes, start, end)
-        })
-        .collect();
-
-    Ok(results)
-}
-
-/// [`total_distance_impl`] for cumulative `ends`. Coordinates must be finite.
-pub fn total_distance_presorted_impl(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    ends: &[usize],
-) -> Result<Vec<f64>, String> {
-    validate_coord_ends(latitudes, longitudes, ends)?;
-
-    let results: Vec<f64> = (0..ends.len())
-        .into_par_iter()
-        .map(|i| {
-            let rows = user_range(ends, i);
-            if rows.len() < 2 {
-                return 0.0;
-            }
-            adjacent_haversine_sum_km(latitudes, longitudes, rows.start, rows.end)
-        })
-        .collect();
-
-    Ok(results)
-}
-
-/// [`total_distance_presorted_impl`] through `indices`, skipping invalid points.
+/// Total distance of each user, whose rows are read through `indices`, skipping invalid points.
 pub fn total_distance_indexed_impl(
     latitudes: &[f64],
     longitudes: &[f64],

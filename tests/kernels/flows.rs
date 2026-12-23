@@ -95,12 +95,12 @@ fn rows_without_any_weight() {
         assert_eq!(matrix, vec![0.0; 25]);
     }
     // A single row used for sampling falls back to a uniform choice.
-    let row = gravity_od_row_impl(1, &lats, &lngs, &none, "power_law", -2.0, 1.0, 1.0).unwrap();
-    close_all(&row, &[0.2; 5]);
+    let row = gravity_od_row_seq(1, &lats, &lngs, &none, &MASS, "power_law", -2.0);
+    close_all(&row, &[0.2, 0.4, 0.6, 0.8, 1.0]);
 }
 
 #[test]
-fn one_od_row_is_normalised_and_the_cached_form_is_its_running_sum() {
+fn od_rows_are_running_sums_of_the_normalised_scores() {
     let (lats, lngs) = columns();
     for origin in 0..5 {
         let expected = normalised(
@@ -108,9 +108,6 @@ fn one_od_row_is_normalised_and_the_cached_form_is_its_running_sum() {
                 .map(|j| score(origin, j, "power_law", -2.0, 1.0, 2.0))
                 .collect(),
         );
-        let row =
-            gravity_od_row_impl(origin, &lats, &lngs, &MASS, "power_law", -2.0, 1.0, 2.0).unwrap();
-        close_all(&row, &expected);
         let cache = CachedGravityOdRows::new(&lats, &lngs, &MASS, "power_law", -2.0, 1.0, 2.0);
         let running: Vec<f64> = expected
             .iter()
@@ -121,9 +118,11 @@ fn one_od_row_is_normalised_and_the_cached_form_is_its_running_sum() {
             .collect();
         close_all(&cache.get(origin), &running);
         close_all(&cache.get(origin), &running);
+        // The sequential form takes the masses already raised to their exponents.
+        let squares = MASS.map(|mass| mass * mass);
+        let row = gravity_od_row_seq(origin, &lats, &lngs, &squares, &MASS, "power_law", -2.0);
+        close_all(&row, &running);
     }
-    let error = gravity_od_row_impl(5, &lats, &lngs, &MASS, "power_law", -2.0, 1.0, 1.0);
-    assert!(error.unwrap_err().contains("origin"));
     close(deterrence(2.0, "exponential", 1.5), (-3.0f64).exp());
     close(deterrence(2.0, "power_law", -3.0), 0.125);
     assert_eq!(validate_equal_lengths(&[]), Ok(0));

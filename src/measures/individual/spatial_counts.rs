@@ -4,10 +4,7 @@ use rayon::prelude::*;
 
 use crate::utils::grouping;
 use crate::utils::helpers::{is_valid_point, user_range, validate_mask};
-use crate::utils::{
-    validate_coord_ends, validate_coord_ranges, validate_ends, validate_indexed_coord_ends,
-    validate_indexed_ends, validate_ranges,
-};
+use crate::utils::{validate_coord_ends, validate_ends, validate_indexed_coord_ends};
 
 /// Distinct coordinate pairs among `rows`; `row_count` is how many rows to expect.
 fn count_distinct(
@@ -26,18 +23,7 @@ fn count_distinct(
     keys.chunk_by(|a, b| a == b).count() as u64
 }
 
-pub fn number_of_visits_impl(
-    n_values: usize,
-    ranges: &[(usize, usize)],
-) -> Result<Vec<u64>, String> {
-    validate_ranges(n_values, ranges)?;
-    Ok(ranges
-        .iter()
-        .map(|&(start, end)| (end - start) as u64)
-        .collect())
-}
-
-/// [`number_of_visits_impl`] for cumulative `ends`.
+/// Number of rows of each user, given cumulative `ends`.
 pub fn number_of_visits_from_ends_impl(
     n_values: usize,
     ends: &[usize],
@@ -48,27 +34,7 @@ pub fn number_of_visits_from_ends_impl(
         .collect())
 }
 
-/// [`number_of_visits_from_ends_impl`] through `indices`, not counting null rows.
-pub fn number_of_visits_indexed_impl(
-    n_values: usize,
-    indices: &[usize],
-    ends: &[usize],
-    valid_rows: Option<&[bool]>,
-) -> Result<Vec<u64>, String> {
-    validate_indexed_ends(n_values, indices, ends)?;
-    validate_mask(valid_rows, n_values, "values")?;
-    Ok((0..ends.len())
-        .map(|i| {
-            let rows = &indices[user_range(ends, i)];
-            match valid_rows {
-                None => rows.len() as u64,
-                Some(valid) => rows.iter().filter(|&&idx| valid[idx]).count() as u64,
-            }
-        })
-        .collect())
-}
-
-/// [`number_of_visits_indexed_impl`] without an index: the number of rows of each code below
+/// [`number_of_visits_from_ends_impl`] for rows in any order: the number of rows of each code below
 /// `num_groups`, not counting null rows.
 pub fn number_of_visits_grouped_impl(
     codes: &[u32],
@@ -86,20 +52,7 @@ pub fn number_of_visits_grouped_impl(
     Ok(counts)
 }
 
-/// Distinct locations in each `(start, end)` range. Coordinates must be finite.
-pub fn number_of_locations_impl(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    ranges: &[(usize, usize)],
-) -> Result<Vec<u64>, String> {
-    validate_coord_ranges(latitudes, longitudes, ranges)?;
-    Ok(ranges
-        .par_iter()
-        .map(|&(start, end)| count_distinct(latitudes, longitudes, end - start, start..end))
-        .collect())
-}
-
-/// [`number_of_locations_impl`] for cumulative `ends`.
+/// Distinct locations of each user, given cumulative `ends`. Coordinates must be finite.
 pub fn number_of_locations_from_ends_impl(
     latitudes: &[f64],
     longitudes: &[f64],

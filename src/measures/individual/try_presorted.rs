@@ -98,12 +98,11 @@ fn validate(
     Ok(())
 }
 
-/// `(value_starts, value_ends, values)`, as in
-/// [`jump_lengths_presorted_impl`](super::jump_lengths::jump_lengths_presorted_impl).
+/// `(value_starts, value_ends, values)`: user `u`'s jumps are `values[value_starts[u]..value_ends[u]]`.
 pub type JumpLengths = (Vec<usize>, Vec<usize>, Vec<f64>);
 
-/// [`jump_lengths_presorted_impl`](super::jump_lengths::jump_lengths_presorted_impl) that checks
-/// the rows: `None` if they do not qualify (see the module docs).
+/// Jump lengths of every user given cumulative `ends`, or `None` if the rows do not qualify (see
+/// the module docs).
 pub fn jump_lengths_try_presorted_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -158,8 +157,8 @@ fn fold_jumps(
         .collect()
 }
 
-/// [`total_distance_presorted_impl`](super::total_distance::total_distance_presorted_impl) that
-/// checks the rows: `None` if they do not qualify (see the module docs).
+/// Total distance of each user given cumulative `ends`, or `None` if the rows do not qualify (see
+/// the module docs).
 pub fn total_distance_try_presorted_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -178,8 +177,8 @@ pub fn total_distance_try_presorted_impl(
     Ok(Some(totals))
 }
 
-/// [`maximum_distance_impl`](super::maximum_distance::maximum_distance_impl) that checks the
-/// rows: `None` if they do not qualify (see the module docs).
+/// Longest jump of each user given cumulative `ends`, or `None` if the rows do not qualify (see
+/// the module docs).
 pub fn maximum_distance_try_presorted_impl(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -219,8 +218,8 @@ fn finite_sum(values: &[f64]) -> Option<f64> {
     ok.then_some(sum)
 }
 
-/// [`radius_of_gyration_presorted_impl`](super::radius_of_gyration::radius_of_gyration_presorted_impl)
-/// that checks the coordinates: `None` if one is not finite. Time order does not matter.
+/// Radius of gyration of each user given cumulative `ends`, and whether the user has any row, or
+/// `None` if a coordinate is not finite. Time order does not matter.
 ///
 /// Each user's centre of mass is summed in row order, as in the kernels that take checked rows:
 /// for a user who barely moves, the radius is no larger than the rounding of that sum, so adding
@@ -368,10 +367,10 @@ pub fn mean_square_displacement_try_presorted_impl(
 mod tests {
     use super::*;
     use crate::measures::collective::square_displacement::mean_square_displacement_indexed_impl;
-    use crate::measures::individual::jump_lengths::jump_lengths_presorted_impl;
-    use crate::measures::individual::maximum_distance::maximum_distance_impl;
-    use crate::measures::individual::radius_of_gyration::radius_of_gyration_presorted_impl;
-    use crate::measures::individual::total_distance::total_distance_presorted_impl;
+    use crate::measures::individual::jump_lengths::jump_lengths_indexed_impl;
+    use crate::measures::individual::maximum_distance::maximum_distance_indexed_impl;
+    use crate::measures::individual::radius_of_gyration::radius_of_gyration_grouped_impl;
+    use crate::measures::individual::total_distance::total_distance_indexed_impl;
 
     /// Latitudes, longitudes, timestamps and ends for users of the given lengths. Time restarts
     /// with each user.
@@ -420,10 +419,23 @@ mod tests {
     fn agrees_with_the_kernels_that_take_checked_rows() {
         let (lats, lngs, times, ends) = rows(&LENGTHS);
 
+        // The kernels that take checked rows, reading the same rows through an index.
+        let indices: Vec<usize> = (0..lats.len()).collect();
+        let wide = |values: &[usize]| -> Vec<u64> { values.iter().map(|&v| v as u64).collect() };
+        let codes: Vec<u32> = ends
+            .iter()
+            .enumerate()
+            .flat_map(|(user, &end)| {
+                let start = if user == 0 { 0 } else { ends[user - 1] };
+                std::iter::repeat_n(user as u32, end - start)
+            })
+            .collect();
+
         let jumps = jump_lengths_try_presorted_impl(&lats, &lngs, &times, &ends)
             .unwrap()
             .unwrap();
-        let expected = jump_lengths_presorted_impl(&lats, &lngs, &ends).unwrap();
+        let expected =
+            jump_lengths_indexed_impl(&lats, &lngs, &wide(&indices), &wide(&ends), None).unwrap();
         assert_eq!(jumps.0, expected.0);
         assert_eq!(jumps.1, expected.1);
         assert_close(&jumps.2, &expected.2);
@@ -431,23 +443,20 @@ mod tests {
         let totals = total_distance_try_presorted_impl(&lats, &lngs, &times, &ends)
             .unwrap()
             .unwrap();
-        assert_close(
-            &totals,
-            &total_distance_presorted_impl(&lats, &lngs, &ends).unwrap(),
-        );
+        let expected = total_distance_indexed_impl(&lats, &lngs, &indices, &ends, None);
+        assert_close(&totals, &expected.unwrap());
 
         let longest = maximum_distance_try_presorted_impl(&lats, &lngs, &times, &ends)
             .unwrap()
             .unwrap();
-        assert_close(
-            &longest,
-            &maximum_distance_impl(&lats, &lngs, &ends).unwrap(),
-        );
+        let expected = maximum_distance_indexed_impl(&lats, &lngs, &indices, &ends, None);
+        assert_close(&longest, &expected.unwrap());
 
         let (radii, validity) = radius_of_gyration_try_presorted_impl(&lats, &lngs, &ends)
             .unwrap()
             .unwrap();
-        let expected = radius_of_gyration_presorted_impl(&lats, &lngs, &ends);
+        let expected =
+            radius_of_gyration_grouped_impl(&lats, &lngs, Some(&codes), ends.len(), None).unwrap();
         assert_close(&radii, &expected.0);
         assert_eq!(validity, expected.1);
     }
@@ -546,10 +555,18 @@ mod tests {
             let (radii, _) = radius_of_gyration_try_presorted_impl(&lats, &lngs, &ends)
                 .unwrap()
                 .unwrap();
-            assert_close(
-                &radii,
-                &radius_of_gyration_presorted_impl(&lats, &lngs, &ends).0,
-            );
+            let mut start = 0;
+            let codes: Vec<u32> = ends
+                .iter()
+                .enumerate()
+                .flat_map(|(user, &end)| {
+                    let length = end - std::mem::replace(&mut start, end);
+                    std::iter::repeat_n(user as u32, length)
+                })
+                .collect();
+            let expected =
+                radius_of_gyration_grouped_impl(&lats, &lngs, Some(&codes), ends.len(), None);
+            assert_close(&radii, &expected.unwrap().0);
         }
     }
 

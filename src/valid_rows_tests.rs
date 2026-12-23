@@ -1,21 +1,21 @@
-//! Every function that takes `indices` and `valid_rows` rejects a mask of the wrong length.
+//! Every function that takes `valid_rows` rejects a mask of the wrong length.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::measures::collective::square_displacement::mean_square_displacement_indexed_impl;
 use crate::measures::individual::home_location::home_location_indexed_impl;
 use crate::measures::individual::k_radius_of_gyration::k_radius_of_gyration_indexed_impl;
-use crate::measures::individual::location_frequency::location_frequency_indexed_impl;
+use crate::measures::individual::location_frequency::location_frequency_indexed_values_impl;
 use crate::measures::individual::max_distance_from_point::{
     max_distance_from_point_from_ends_impl, max_distance_from_point_indexed_impl,
 };
 use crate::measures::individual::maximum_distance::maximum_distance_indexed_impl;
-use crate::measures::individual::radius_of_gyration::radius_of_gyration_indexed_impl;
+use crate::measures::individual::radius_of_gyration::radius_of_gyration_grouped_impl;
 use crate::measures::individual::recency_rank::{
-    recency_rank_indexed_impl, recency_rank_presorted_impl,
+    recency_rank_indexed_values_impl, recency_rank_presorted_impl,
 };
 use crate::measures::individual::spatial_counts::{
-    number_of_locations_indexed_impl, number_of_visits_indexed_impl,
+    number_of_locations_indexed_impl, number_of_visits_grouped_impl,
 };
 use crate::measures::individual::total_distance::total_distance_indexed_impl;
 use crate::measures::individual::uncorrelated_entropy::uncorrelated_entropy_indexed_impl;
@@ -59,7 +59,7 @@ fn fallible_functions_return_an_error() {
         );
         assert_rejected(
             "location_frequency",
-            location_frequency_indexed_impl(&X, &X, &INDICES, &ENDS, valid),
+            location_frequency_indexed_values_impl(&X, &X, &INDICES, &ENDS, false, valid),
         );
         assert_rejected(
             "max_distance_from_point_from_ends",
@@ -75,7 +75,7 @@ fn fallible_functions_return_an_error() {
         );
         assert_rejected(
             "recency_rank",
-            recency_rank_indexed_impl(&X, &X, &INDICES, &ENDS, valid),
+            recency_rank_indexed_values_impl(&X, &X, &INDICES, &ENDS, valid),
         );
         assert_rejected(
             "recency_rank_presorted",
@@ -87,7 +87,11 @@ fn fallible_functions_return_an_error() {
         );
         assert_rejected(
             "number_of_visits",
-            number_of_visits_indexed_impl(2, &INDICES, &ENDS, valid),
+            number_of_visits_grouped_impl(&[0, 0], 1, valid),
+        );
+        assert_rejected(
+            "radius_of_gyration",
+            radius_of_gyration_grouped_impl(&X, &X, None, 1, valid),
         );
         assert_rejected(
             "total_distance",
@@ -131,9 +135,6 @@ fn assert_panics(name: &str, run: impl FnOnce()) {
 fn infallible_functions_panic() {
     for mask in WRONG {
         let valid = Some(mask);
-        assert_panics("radius_of_gyration", || {
-            radius_of_gyration_indexed_impl(&X, &X, &INDICES, &ENDS, valid);
-        });
         assert_panics("compress_trajectory_representatives", || {
             compress_trajectory_representatives_indexed_impl(&X, &X, &INDICES, &ENDS, valid, 0.1);
         });

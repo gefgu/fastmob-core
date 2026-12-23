@@ -20,7 +20,6 @@ use crate::utils::{validate_coord_ends, validate_indexed_coord_ends};
 /// `(lat, lng, visits)` of each location of one user.
 type UserLocations = Vec<(f64, f64, u64)>;
 
-type LocFreqData = (Vec<f64>, Vec<f64>, Vec<u64>, Vec<usize>, Vec<usize>);
 type LocFreqValuesData = (
     Vec<f64>,
     Vec<f64>,
@@ -30,18 +29,6 @@ type LocFreqValuesData = (
     Vec<usize>,
     Vec<f64>,
 );
-
-/// Builds the "data" shape.
-fn location_frequency_data_from_locs(per_user: Vec<UserLocations>) -> LocFreqData {
-    let (starts, ends) = grouping::column_bounds(&per_user);
-    (
-        grouping::column(&per_user, |_, _, loc| loc.0),
-        grouping::column(&per_user, |_, _, loc| loc.1),
-        grouping::column(&per_user, |_, _, loc| loc.2),
-        starts,
-        ends,
-    )
-}
 
 /// Each distinct location with its number of rows, most visited first, then by coordinates.
 fn count_locations(
@@ -112,41 +99,6 @@ fn collect_presorted(
             count_locations(latitudes, longitudes, row_count, valid)
         })
         .collect()
-}
-
-/// Visit counts per user for indexed input ("data" shape).
-pub fn location_frequency_indexed_impl(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    indices: &[usize],
-    ends: &[usize],
-    valid_rows: Option<&[bool]>,
-) -> Result<LocFreqData, String> {
-    Ok(location_frequency_data_from_locs(
-        location_frequency_locs_for_indexed(latitudes, longitudes, indices, ends, valid_rows)?,
-    ))
-}
-
-/// [`location_frequency_indexed_impl`] with rows selected by a predicate.
-pub fn location_frequency_indexed_with_row_validity_impl<F>(
-    latitudes: &[f64],
-    longitudes: &[f64],
-    indices: &[usize],
-    ends: &[usize],
-    is_valid_row: F,
-) -> Result<LocFreqData, String>
-where
-    F: Fn(usize) -> bool + Sync,
-{
-    Ok(location_frequency_data_from_locs(
-        location_frequency_locs_for_indexed_with_row_validity_impl(
-            latitudes,
-            longitudes,
-            indices,
-            ends,
-            is_valid_row,
-        )?,
-    ))
 }
 
 /// Builds the "values" shape; with `normalize`, values are shares of the user's visits.
