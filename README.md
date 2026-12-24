@@ -12,7 +12,7 @@ social-analysis kernels.
 
 ```toml
 [dependencies]
-fastmob-core = "0.3"
+fastmob-core = "0.4"
 ```
 
 ## Example
@@ -34,7 +34,7 @@ assert!((distance_km - 343.0).abs() < 2.0);
 Disable defaults when a portable, dependency-minimal build is preferred:
 
 ```toml
-fastmob-core = { version = "0.3", default-features = false }
+fastmob-core = { version = "0.4", default-features = false }
 ```
 
 ## API and compatibility
