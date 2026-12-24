@@ -326,8 +326,10 @@ fn converged(simplex: &[(Vec<f64>, f64)]) -> bool {
 /// The negative log-likelihood of bin counts; `masses` holds the weighted density at each point.
 fn grouped_neg_log_likelihood(masses: &[f64], counts: &[f64]) -> f64 {
     let bins: Vec<f64> = masses
-        .chunks_exact(POINTS_PER_BIN)
-        .map(pairwise_sum)
+        .as_chunks::<POINTS_PER_BIN>()
+        .0
+        .iter()
+        .map(|bin| pairwise_sum(bin))
         .collect();
     let total = pairwise_sum(&bins);
     let shares: Vec<f64> = bins.iter().map(|mass| mass / total).collect();
