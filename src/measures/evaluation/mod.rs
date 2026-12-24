@@ -1,3 +1,5 @@
+//! Comparisons between two datasets, e.g. real against generated.
+
 pub mod cpc;
 pub mod jsd;
 pub mod kl_divergence;

@@ -1,15 +1,25 @@
+//! The mobility hierarchy: tripleg lengths, then trips, then tours.
+//!
+//! All inputs are parallel columns grouped by user (all rows of a user together) and in time
+//! order within a user.
+
 use std::collections::BTreeMap;
 
+use crate::constants::NULL_SENTINEL;
 use crate::utils::haversine::haversine_km;
 
-pub const NULL_I64: i64 = i64::MIN;
+/// "No staypoint / no location" in the `i64` id columns.
+pub const NULL_I64: i64 = NULL_SENTINEL;
 
+/// One entry per `(user, segment)`, sorted by user then segment.
 pub struct TriplegLengthsResult {
     pub uid_codes: Vec<u32>,
     pub segment_ids: Vec<i64>,
     pub lengths_km: Vec<f64>,
 }
 
+/// One entry per trip. Trip `i` consists of the triplegs
+/// `tripleg_ids[tripleg_offsets[i]..tripleg_offsets[i + 1]]`.
 pub struct TripsResult {
     pub uid_codes: Vec<u32>,
     pub started_at_us: Vec<i64>,
@@ -20,6 +30,9 @@ pub struct TripsResult {
     pub tripleg_ids: Vec<i64>,
 }
 
+/// One entry per tour. Tour `i` consists of the trips
+/// `journey_trip_ids[journey_offsets[i]..journey_offsets[i + 1]]`; `location_ids` is where it
+/// starts and ends.
 pub struct ToursResult {
     pub uid_codes: Vec<u32>,
     pub started_at_us: Vec<i64>,
@@ -29,7 +42,11 @@ pub struct ToursResult {
     pub journey_trip_ids: Vec<i64>,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Length in km of every segment of a positionfix sequence.
+///
+/// The distance between two consecutive points counts towards the segment of the later point,
+/// except when that point is the first one of a stop: then it was travelled during the previous
+/// segment and counts there. The first point of each user contributes nothing.
 pub fn tripleg_lengths_attributed_impl(
     uid_codes: &[u32],
     segment_ids: &[i64],
@@ -83,7 +100,15 @@ pub fn tripleg_lengths_attributed_impl(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Groups triplegs into trips, a trip being the travel between two activity staypoints.
+///
+/// Each row is a timeline entry: `kind_codes` is 0 for a staypoint and 1 for a tripleg, and
+/// `activity` marks the staypoints that end a trip.
+///
+/// 1. For each row, find the last activity staypoint before it (the origin) and the next one
+///    after it (the destination), [`NULL_I64`] if there is none.
+/// 2. Number the trips of each user by counting activity staypoints.
+/// 3. Collect the triplegs of each trip, spanning from its earliest start to its latest end.
 pub fn trips_from_timeline_impl(
     uid_codes: &[u32],
     kind_codes: &[u8],
@@ -104,6 +129,7 @@ pub fn trips_from_timeline_impl(
         return Err("trip timeline input arrays must have the same length".to_string());
     }
 
+    // 1. Origin and destination staypoint of every row.
     let mut origin = vec![NULL_I64; n];
     let mut destination = vec![NULL_I64; n];
     let mut local_trip_idx = vec![0i64; n];
@@ -130,6 +156,7 @@ pub fn trips_from_timeline_impl(
         destination[i] = next_seen;
     }
 
+    // 2. Trip number of every row.
     let mut running = 0i64;
     for i in 0..n {
         if i == 0 || uid_codes[i] != uid_codes[i - 1] {
@@ -141,7 +168,7 @@ pub fn trips_from_timeline_impl(
         }
     }
 
-    #[derive(Clone)]
+    // 3. One accumulator per trip, in the order the trips first appear.
     struct TripAccumulator {
         uid_code: u32,
         started_at_us: i64,
@@ -211,8 +238,13 @@ pub fn trips_from_timeline_impl(
     })
 }
 
-// TODO(cleanup): destination scan is O(n^2) per user when origins never close; profile before optimising.
-#[allow(clippy::too_many_arguments)]
+/// Finds tours: runs of trips that return to where they started.
+///
+/// Scanning a user's trips in order, a tour starts at a trip whose origin location is known and
+/// closes at the first trip from there on whose destination is that location. The search then
+/// resumes after it, so tours do not overlap or nest.
+///
+/// Cost is O(n²) per user in the worst case (origins that are never returned to).
 pub fn tours_from_trips_impl(
     uid_codes: &[u32],
     trip_ids: &[i64],

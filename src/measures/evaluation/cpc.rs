@@ -1,11 +1,20 @@
-//! Sparse common-part-of-commuters comparison.
+//! Common part of commuters (CPC) and related overlap scores between two sets of flows, from 0
+//! (nothing in common) to 1 (identical).
 
 use std::hash::Hash;
 
 use rustc_hash::FxHashMap;
 
+/// Width of the distance histogram bins of [`common_part_of_commuters_distance`].
+const DISTANCE_BIN_KM: f64 = 2.0;
+
+/// Total weight of each `(origin, destination)` edge.
 pub type EdgeCounts<K> = FxHashMap<(K, K), f64>;
 
+/// Sums the edge weights and returns them with their total.
+///
+/// Edges with a null end, self-loops and zero weights are ignored; a negative or non-finite
+/// weight is an error.
 pub fn sparse_edge_counts<K: Eq + Hash + Copy>(
     edges: impl IntoIterator<Item = (Option<K>, Option<K>, f64)>,
 ) -> Result<(EdgeCounts<K>, f64), String> {
@@ -27,6 +36,7 @@ pub fn sparse_edge_counts<K: Eq + Hash + Copy>(
     Ok((counts, total))
 }
 
+/// CPC: twice the shared flow over the sum of both totals; 0 without flow.
 pub fn common_part_of_commuters_from_counts<K: Eq + Hash>(
     counts_a: EdgeCounts<K>,
     total_a: f64,
@@ -49,6 +59,7 @@ pub fn common_part_of_commuters_from_counts<K: Eq + Hash>(
     2.0 * common / total
 }
 
+/// Like CPC but ignoring weights: which edges exist in both.
 pub fn common_part_of_links_from_counts<K: Eq + Hash>(
     counts_a: &EdgeCounts<K>,
     counts_b: &EdgeCounts<K>,
@@ -64,6 +75,8 @@ pub fn common_part_of_links_from_counts<K: Eq + Hash>(
     2.0 * common as f64 / total as f64
 }
 
+/// Overlap of the histograms of two sets of trip distances in km, in 2 km bins, relative to the
+/// number of distances in `values_a`.
 pub fn common_part_of_commuters_distance(values_a: &[f64], values_b: &[f64]) -> f64 {
     if values_a.is_empty() || values_b.is_empty() {
         return 0.0;
@@ -76,13 +89,13 @@ pub fn common_part_of_commuters_distance(values_a: &[f64], values_b: &[f64]) -> 
     if !max.is_finite() || max <= 0.0 {
         return 0.0;
     }
-    let bins = (max / 2.0).ceil() as usize;
+    let bins = (max / DISTANCE_BIN_KM).ceil() as usize;
     let mut a = vec![0u64; bins];
     let mut b = vec![0u64; bins];
     for (values, counts) in [(values_a, &mut a), (values_b, &mut b)] {
         for &value in values {
             if value.is_finite() && value >= 0.0 {
-                counts[((value / 2.0).floor() as usize).min(bins - 1)] += 1;
+                counts[((value / DISTANCE_BIN_KM).floor() as usize).min(bins - 1)] += 1;
             }
         }
     }
@@ -93,11 +106,8 @@ pub fn common_part_of_commuters_distance(values_a: &[f64], values_b: &[f64]) -> 
     a.iter().zip(b).map(|(&x, y)| x.min(y) as f64).sum::<f64>() / denominator
 }
 
-/// Compute CPC from sparse weighted OD edge streams.
-///
-/// Null endpoints and self-loops are ignored. Edge weights must be finite and
-/// non-negative; zero-weight edges are ignored. The kernel stores only edges
-/// that occur in either input, never a dense location-by-location matrix.
+/// CPC of two weighted origin-destination edge lists (see [`sparse_edge_counts`]). Only the
+/// edges present are stored, never a location-by-location matrix.
 pub fn common_part_of_commuters<K: Eq + Hash + Copy>(
     edges_a: impl IntoIterator<Item = (Option<K>, Option<K>, f64)>,
     edges_b: impl IntoIterator<Item = (Option<K>, Option<K>, f64)>,
@@ -139,9 +149,7 @@ mod tests {
 
     #[test]
     fn works_with_u64_keys_directly() {
-        // exercises the generic key type with values well past u32::MAX, as
-        // real H3 cell ids are -- the numeric-id CPC fast path skips
-        // factorization and hashes these directly.
+        // H3 cell ids are far above `u32::MAX`.
         let big = 1u64 << 40;
         let value = common_part_of_commuters(
             [(Some(big), Some(big + 1), 1.0)],

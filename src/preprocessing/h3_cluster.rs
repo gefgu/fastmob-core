@@ -1,4 +1,4 @@
-//! H3-cell connected-component clustering for recurring stop locations.
+//! Clusters each user's recurring stops: busy H3 cells that touch form one cluster.
 
 use std::cmp::Reverse;
 
@@ -7,13 +7,16 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use super::h3::{INVALID_CELL, batch_latlng_to_cells};
+use crate::utils::helpers::validate_mask;
 
+/// Rows in a cell or cluster, and the first of them.
 #[derive(Debug, Clone, Copy)]
 struct CellStats {
     count: usize,
     first_row: usize,
 }
 
+/// Disjoint sets with path compression and union by rank.
 #[derive(Debug)]
 struct UnionFind {
     parent: Vec<usize>,
@@ -52,8 +55,11 @@ impl UnionFind {
     }
 }
 
-/// Cluster one user's already-tessellated cells by active H3 cells and
-/// immediate neighbors.
+/// Cluster label of each of one user's cells, -1 for noise.
+///
+/// 1. Keep the cells with at least `min_samples` rows.
+/// 2. Join neighbouring kept cells.
+/// 3. Number the groups from 0, largest first (ties by first row).
 fn cluster_cell_range(
     cells: &[u64],
     first_row: usize,
@@ -61,7 +67,7 @@ fn cluster_cell_range(
 ) -> Result<Vec<i32>, String> {
     let mut cell_stats: FxHashMap<u64, CellStats> = FxHashMap::default();
     for (offset, &cell) in cells.iter().enumerate() {
-        // Rows with invalid or null coordinates carry no location: leave them as noise (-1).
+        // Rows without a location stay noise.
         if cell == INVALID_CELL {
             continue;
         }
@@ -124,9 +130,10 @@ fn cluster_cell_range(
     Ok(labels)
 }
 
-/// Cluster each contiguous user range by active H3 cells and immediate
-/// neighbors. Coordinate tessellation and independent user ranges run on the
-/// Rayon pool; the Arrow binding releases the GIL around this call.
+/// Cluster label of every row, clustering each user's rows separately: cells at `resolution`
+/// with at least `min_samples` rows, joined to their neighbours. -1 marks noise.
+///
+/// `group_ends` are the cumulative end offsets of the users and must cover all rows.
 pub fn h3_connected_components(
     lats: &[f64],
     lngs: &[f64],
@@ -147,12 +154,8 @@ pub fn h3_connected_components(
         return Err("group_ends must be sorted and end at the coordinate length".to_string());
     }
 
-    if valid_rows.is_some_and(|valid| valid.len() != lats.len()) {
-        return Err("valid_rows must have the same length as the coordinate arrays".to_string());
-    }
+    validate_mask(valid_rows, lats.len(), "coordinates")?;
 
-    // Invalid, non-finite, out-of-range or null coordinates map to INVALID_CELL and end up as
-    // noise, the same way `batch_latlng_to_cells` treats them everywhere else.
     let cells = batch_latlng_to_cells(lats, lngs, resolution, valid_rows);
 
     let starts = std::iter::once(0)

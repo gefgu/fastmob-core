@@ -1,28 +1,16 @@
-//! Top-Down Time Ratio (TD-TR) simplification, an iterative (explicit
-//! stack, not recursive) port of MovingPandas' `TopDownTimeRatioGeneralizer`
-//! (Meratnia & de By, 2004).
+//! Top-Down Time Ratio (Meratnia & de By, 2004), after MovingPandas.
 //!
-//! Unlike Douglas-Peucker, which measures perpendicular distance from a
-//! point to the *spatial* replacement line, TD-TR measures distance from a
-//! point to its *spatiotemporal* projection: the position the trajectory
-//! would be at that point's timestamp if it moved along a straight line at
-//! constant speed between the segment's endpoints. That projection is
-//! computed in the same local planar kilometre plane used by
-//! Douglas-Peucker, matching MovingPandas' own choice of interpolating in
-//! projected Cartesian space rather than along the great circle.
+//! Like Douglas-Peucker, but a point is compared with where it would be at its timestamp if the
+//! segment were travelled at constant speed.
 
 use crate::utils::haversine::project_local_planar_km;
+use crate::utils::timestamp::Timestamp;
 
-/// Return the 0-based local indices retained by Top-Down Time Ratio
-/// simplification for a single user's trajectory.
-///
-/// `epsilon_km` is the spatiotemporal distance tolerance, in kilometres,
-/// between a point and its time-interpolated position on the candidate
-/// replacement segment.
-pub fn top_down_time_ratio_indices(
+/// Indices kept, with `epsilon_km` as the tolerance.
+pub fn top_down_time_ratio_indices<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     epsilon_km: f64,
 ) -> Vec<usize> {
     let n = lats.len();
@@ -35,9 +23,7 @@ pub fn top_down_time_ratio_indices(
     keep[0] = true;
     keep[n - 1] = true;
 
-    // Explicit stack of inclusive (start, end) index ranges still needing
-    // subdivision, mirroring the recursive `td_tr` reference implementation
-    // without recursion.
+    // Ranges still to split, as an explicit stack instead of recursion.
     let mut stack: Vec<(usize, usize)> = vec![(0, n - 1)];
 
     while let Some((start, end)) = stack.pop() {
@@ -45,8 +31,8 @@ pub fn top_down_time_ratio_indices(
             continue;
         }
 
-        let t0 = times[start];
-        let t1 = times[end];
+        let t0 = times[start].to_seconds();
+        let t1 = times[end].to_seconds();
         let de = t1 - t0;
         let (x0, y0) = coords[start];
         let (x1, y1) = coords[end];
@@ -57,7 +43,7 @@ pub fn top_down_time_ratio_indices(
         let mut farthest_dist = -1.0f64;
 
         for idx in (start + 1)..end {
-            let di = times[idx] - t0;
+            let di = times[idx].to_seconds() - t0;
             let ratio = if de != 0.0 { di / de } else { 0.0 };
             let calc_x = x0 + dx * ratio;
             let calc_y = y0 + dy * ratio;

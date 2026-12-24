@@ -1,9 +1,15 @@
-//! RECAST temporal-contact construction, paper RND, and validation kernels.
+//! RECAST social-tie classification (Vaz de Melo et al., 2015) from co-presence data.
 //!
-//! The classifier follows Section 5 of Vaz de Melo et al. (2015).  Event
-//! graphs are UTC-day snapshots; RND samples each possible pair in a snapshot
-//! with the paper's degree-product probability, and T-RND applies RND to every
-//! snapshot independently.
+//! 1. Build one contact graph per UTC day: two users are linked if they were at the same place
+//!    at the same time long enough.
+//! 2. For every pair that ever met, measure *persistence* (share of days with the link) and
+//!    *topological overlap* (share of common neighbours in the union of all days).
+//! 3. Generate random graphs with the same expected degrees (the paper's RND, applied to each day
+//!    separately: T-RND) and take the values that random graphs exceed with probability `p_rnd`
+//!    as thresholds.
+//! 4. Classify each pair by which thresholds it exceeds.
+//!
+//! Set `FASTMOB_PROFILE_RECAST` to print stage timings.
 
 #[cfg(feature = "numkong")]
 use numkong::SparseIntersect;
@@ -13,10 +19,12 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::hash::Hash;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
+/// Prints a stage timing when `FASTMOB_PROFILE_RECAST` is set.
 fn profile(stage: &str, start: Instant, edges: usize) {
     if std::env::var_os("FASTMOB_PROFILE_RECAST").is_some() {
         eprintln!(
@@ -26,36 +34,32 @@ fn profile(stage: &str, start: Instant, edges: usize) {
     }
 }
 
+/// An undirected edge, smaller node first.
 type Edge = (u32, u32);
+
+/// `(edge_from, edge_to, persistence)`, sorted by edge.
+type Aggregate = (Vec<u32>, Vec<u32>, Vec<f32>);
+
+/// What the null model needs of one day: nodes by descending degree, their degrees, and the sum
+/// of degrees.
+type SamplingDay = (Vec<u32>, Vec<f64>, usize);
+
 const DAY_MS: i64 = 86_400_000;
 
-/// A raw daily co-presence graph is deliberately separate from RECAST: it
-/// records who shared a location on a day, without inferring social ties.
-pub struct ContactGraphMetrics {
-    pub clustering_coefficient: Vec<f64>,
-    pub topological_overlap: Vec<f64>,
-}
-
-/// Compute generic contact-network metrics without entering RECAST's null
-/// model or classification pipeline.
-pub fn contact_graph_metrics(node_count: usize, from: &[u32], to: &[u32]) -> ContactGraphMetrics {
-    ContactGraphMetrics {
-        clustering_coefficient: local_clustering_coefficients(node_count, from, to),
-        topological_overlap: topological_overlaps(node_count, from, to)
-            .into_iter()
-            .map(f64::from)
-            .collect(),
-    }
-}
+/// Largest total size of the neighbourhood bitmaps in [`topological_overlaps`], in 64-bit words
+/// (4 GiB).
+const MAX_BITMAP_WORDS: usize = 512 * 1024 * 1024;
 
 fn edge(a: u32, b: u32) -> Edge {
     if a < b { (a, b) } else { (b, a) }
 }
+/// Seed of the random stream of one `(replica, day)`, so results do not depend on scheduling.
 fn stream_seed(seed: u64, replica: usize, window: usize) -> u64 {
     seed ^ (replica as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (window as u64).wrapping_mul(0xD1B5_4A32_D192_ED03)
 }
 
+/// A user's stay, clipped to one day.
 #[derive(Clone)]
 struct Interval {
     user: u32,
@@ -63,13 +67,21 @@ struct Interval {
     end: i64,
 }
 
+/// One contact graph per day; `events[i]` is the day starting at `window_starts_ms[i]`.
 #[derive(Clone)]
 pub struct TemporalEvents {
     pub events: Vec<FxHashSet<Edge>>,
     pub window_starts_ms: Vec<i64>,
 }
 
-/// Build UTC-day event graphs. Contacts require the supplied strict overlap.
+/// Builds the daily contact graphs from stays `(user, location, start, end)` in milliseconds.
+///
+/// Two users are linked on a day when they were at the same location and their stays, cut to
+/// that day, overlapped for at least `min_contact_ms`.
+///
+/// 1. Split stays by day and group them by `(day, location)`.
+/// 2. Sweep each group in start order to find the overlapping pairs.
+/// 3. Merge the pairs of each day.
 pub fn event_graphs(
     users: &[u32],
     locations: &[u32],
@@ -112,8 +124,7 @@ pub fn event_graphs(
             }
         }
     }
-    // Buckets are independent once intervals have been assigned. Sort first so
-    // parallel scheduling cannot affect the subsequent per-day merge order.
+    // Sorted so the merge order below does not depend on the hash map.
     let mut buckets: Vec<_> = groups.into_iter().collect();
     buckets.sort_unstable_by_key(|((window, location), _)| (*window, *location));
     let bucket_edges: Vec<(usize, Vec<Edge>)> = buckets
@@ -124,10 +135,10 @@ pub fn event_graphs(
             let mut active: FxHashMap<u32, usize> = FxHashMap::default();
             let mut edges = FxHashSet::default();
             for current in intervals {
-                // All retained intervals are long enough. Since starts are
-                // sorted, an active user qualifies exactly when some end is
-                // >= current.start + min_contact_ms. Keep one count per user
-                // so repeated overlapping stays don't repeat pair work.
+                // Every retained stay lasts at least `min_contact_ms` and stays come in start
+                // order, so an earlier one overlaps this one long enough exactly if it ends at
+                // or after `required_end`. `active` counts each user's live stays, so a user
+                // with several is paired once.
                 let required_end = current.start + min_contact_ms;
                 while let Some(&Reverse((end, user))) = expiry.peek() {
                     if end >= required_end {
@@ -165,12 +176,15 @@ pub fn event_graphs(
     }
 }
 
+/// The daily graphs flattened: day `i` has edges `edge_offsets[i]..edge_offsets[i + 1]`.
 pub struct TemporalGraphOutput {
     pub window_starts_ms: Vec<i64>,
     pub edge_offsets: Vec<u64>,
     pub edge_from: Vec<u32>,
     pub edge_to: Vec<u32>,
 }
+
+/// Flattens the daily graphs, each day's edges sorted.
 pub fn flatten_events(temporal: &TemporalEvents) -> TemporalGraphOutput {
     let mut offsets = Vec::with_capacity(temporal.events.len() + 1);
     let mut from = Vec::new();
@@ -193,9 +207,39 @@ pub fn flatten_events(temporal: &TemporalEvents) -> TemporalGraphOutput {
     }
 }
 
-/// Aggregate the already-built daily event graphs. This is shared with raw
-/// contact-network output and deliberately does not invoke RECAST sampling or
-/// classification.
+/// Adds the counts of `other` to `counts`.
+fn merge_counts<K: Eq + Hash>(
+    mut counts: FxHashMap<K, usize>,
+    other: FxHashMap<K, usize>,
+) -> FxHashMap<K, usize> {
+    for (key, count) in other {
+        *counts.entry(key).or_insert(0) += count;
+    }
+    counts
+}
+
+/// Sorts the edges and turns each day count into a persistence (`count / steps`).
+fn aggregate_from_counts<P>(
+    counts: FxHashMap<Edge, usize>,
+    steps: usize,
+    to_persistence: impl Fn(f64) -> P,
+) -> (Vec<u32>, Vec<u32>, Vec<P>) {
+    let mut values: Vec<_> = counts.into_iter().collect();
+    values.sort_unstable_by_key(|(e, _)| *e);
+    let denom = steps.max(1) as f64;
+    let mut from = Vec::with_capacity(values.len());
+    let mut to = Vec::with_capacity(values.len());
+    let mut persistence = Vec::with_capacity(values.len());
+    for ((u, v), n) in values {
+        from.push(u);
+        to.push(v);
+        persistence.push(to_persistence(n as f64 / denom));
+    }
+    (from, to, persistence)
+}
+
+/// Union of flattened daily graphs (see [`TemporalGraphOutput`]) as
+/// `(edge_from, edge_to, persistence)`.
 pub fn aggregate_flat_events(
     edge_offsets: &[u64],
     edge_from: &[u32],
@@ -214,55 +258,23 @@ pub fn aggregate_flat_events(
             }
             counts
         })
-        .reduce(FxHashMap::default, |mut left, right| {
-            for (pair, count) in right {
-                *left.entry(pair).or_insert(0) += count;
-            }
-            left
-        });
-    let mut values: Vec<_> = counts.into_iter().collect();
-    values.sort_unstable_by_key(|(pair, _)| *pair);
-    let denominator = steps.max(1) as f64;
-    let mut from = Vec::with_capacity(values.len());
-    let mut to = Vec::with_capacity(values.len());
-    let mut persistence = Vec::with_capacity(values.len());
-    for ((u, v), count) in values {
-        from.push(u);
-        to.push(v);
-        persistence.push(count as f64 / denominator);
-    }
-    (from, to, persistence)
+        .reduce(FxHashMap::default, merge_counts);
+    aggregate_from_counts(counts, steps, |persistence| persistence)
 }
 
-fn aggregate_from_counts(
-    counts: FxHashMap<Edge, usize>,
-    steps: usize,
-) -> (Vec<u32>, Vec<u32>, Vec<f32>) {
-    let mut values: Vec<_> = counts.into_iter().collect();
-    values.sort_unstable_by_key(|(e, _)| *e);
-    let denom = steps.max(1) as f64;
-    let mut from = Vec::with_capacity(values.len());
-    let mut to = Vec::with_capacity(values.len());
-    let mut persistence = Vec::with_capacity(values.len());
-    for ((u, v), n) in values {
-        from.push(u);
-        to.push(v);
-        persistence.push((n as f64 / denom) as f32);
-    }
-    (from, to, persistence)
-}
-
-fn aggregate_serial(events: &[FxHashSet<Edge>]) -> (Vec<u32>, Vec<u32>, Vec<f32>) {
+/// [`aggregate`] on the current thread.
+fn aggregate_serial(events: &[FxHashSet<Edge>]) -> Aggregate {
     let mut counts: FxHashMap<Edge, usize> = FxHashMap::default();
     for event in events {
         for &e in event {
             *counts.entry(e).or_insert(0) += 1;
         }
     }
-    aggregate_from_counts(counts, events.len())
+    aggregate_from_counts(counts, events.len(), |p| p as f32)
 }
 
-fn aggregate(events: &[FxHashSet<Edge>]) -> (Vec<u32>, Vec<u32>, Vec<f32>) {
+/// Union of the daily graphs with each edge's persistence, in parallel.
+fn aggregate(events: &[FxHashSet<Edge>]) -> Aggregate {
     let counts = events
         .par_iter()
         .fold(FxHashMap::default, |mut counts, event| {
@@ -271,27 +283,14 @@ fn aggregate(events: &[FxHashSet<Edge>]) -> (Vec<u32>, Vec<u32>, Vec<f32>) {
             }
             counts
         })
-        .reduce(FxHashMap::default, |mut left, right| {
-            for (edge, count) in right {
-                *left.entry(edge).or_insert(0) += count;
-            }
-            left
-        });
-    aggregate_from_counts(counts, events.len())
+        .reduce(FxHashMap::default, merge_counts);
+    aggregate_from_counts(counts, events.len(), |p| p as f32)
 }
 
-// perf (10M-row RECAST, `perf record`/`perf report`) showed this loop at
-// ~35-40% of total cycles -- the single dominant cost in the whole RECAST
-// classifier. `a`/`b` are node adjacency lists from `build_adjacency_csr`,
-// which are already sorted and duplicate-free (each edge contributes at most
-// one entry per side), satisfying numkong's `SparseIntersect` precondition.
-// When the `numkong` feature is enabled (the project default), this calls
-// its SIMD sorted-set intersection -- on this host (Ice Lake-SP) that's a
-// real AVX-512 VP2INTERSECT-style block intersection, not just a compiler
-// hint. `#[cfg(not(feature = "numkong"))]` below keeps the branchless
-// scalar version as a correctness-equivalent fallback for builds where
-// numkong is disabled (e.g. CI wheel builds avoiding its manylinux/
-// musllinux cross-build friction, see fastmob-core/Cargo.toml).
+/// Size of the intersection of two sorted, duplicate-free lists.
+///
+/// This is the hottest loop of the classifier (35-40% of cycles when profiled), hence NumKong's
+/// SIMD intersection, or without it a merge written to avoid unpredictable branches.
 #[inline(always)]
 fn count_common(a: &[u32], b: &[u32]) -> usize {
     #[cfg(feature = "numkong")]
@@ -300,16 +299,7 @@ fn count_common(a: &[u32], b: &[u32]) -> usize {
     }
     #[cfg(not(feature = "numkong"))]
     {
-        // `perf stat -e branches,branch-misses` measured only a 0.80%
-        // misprediction rate on the if/else version -- not the dominant
-        // cost, but real (~3.5% of total cycles by rough estimate:
-        // mispredicts * ~17-cycle penalty / total cycles). Resolving each
-        // comparison to a 0/1 value first and using that directly for the
-        // advance amount (instead of branching on it) compiles to
-        // `setcc`+add rather than conditional jumps, removing that
-        // misprediction cost outright. Same three-way outcome per
-        // iteration as a branchy if/else: advance `i`, advance `j`, or
-        // advance both and count a match.
+        // Each comparison becomes 0 or 1 and is added directly, so there is no branch.
         let (mut i, mut j, mut n) = (0, 0, 0);
         while i < a.len() && j < b.len() {
             let x = a[i];
@@ -321,14 +311,10 @@ fn count_common(a: &[u32], b: &[u32]) -> usize {
         n
     }
 }
-/// Flat CSR adjacency: `flat[offsets[u]..offsets[u+1]]` is node `u`'s sorted,
-/// deduplicated neighbor list. Unlike `Vec<Vec<u32>>` (one heap allocation per
-/// node), this is one contiguous buffer, which matters a lot here: `overlaps`
-/// below does millions of neighbor-list lookups at arbitrary node indices, and
-/// a flat buffer turns each lookup from "chase a pointer to a scattered heap
-/// block" into "one offset lookup into a buffer that's already resident."
-/// Sorting each node's slice is comparatively cheap next to that, so it stays
-/// a plain serial loop rather than adding unsafe disjoint-slice parallelism.
+/// Sorted neighbour lists in one buffer: node `u` has `flat[offsets[u]..offsets[u + 1]]`.
+///
+/// One contiguous buffer instead of a `Vec` per node, because overlap computation looks up
+/// millions of lists in random order. `from`/`to` must be unique edges.
 fn build_adjacency_csr(node_count: usize, from: &[u32], to: &[u32]) -> (Vec<usize>, Vec<u32>) {
     let mut degree = vec![0usize; node_count];
     for i in 0..from.len() {
@@ -339,34 +325,43 @@ fn build_adjacency_csr(node_count: usize, from: &[u32], to: &[u32]) -> (Vec<usiz
     for i in 0..node_count {
         offsets[i + 1] = offsets[i] + degree[i];
     }
-    let mut flat = vec![0u32; offsets[node_count] as usize];
+    let mut flat = vec![0u32; offsets[node_count]];
     let mut cursor = offsets.clone();
     for i in 0..from.len() {
         let (u, v) = (from[i], to[i]);
-        flat[cursor[u as usize] as usize] = v;
+        flat[cursor[u as usize]] = v;
         cursor[u as usize] += 1;
-        flat[cursor[v as usize] as usize] = u;
+        flat[cursor[v as usize]] = u;
         cursor[v as usize] += 1;
     }
-    // `from`/`to` are already unique edges, so each side contributes at most
-    // one entry per neighbor -- no duplicates possible, sort only.
     for i in 0..node_count {
-        let s = offsets[i] as usize;
-        let e = offsets[i + 1] as usize;
-        flat[s..e].sort_unstable();
+        flat[offsets[i]..offsets[i + 1]].sort_unstable();
     }
     (offsets, flat)
 }
-fn overlaps(node_count: usize, from: &[u32], to: &[u32]) -> Vec<f32> {
+
+/// Shared neighbours as a fraction of all neighbours of either end (0 if there are none).
+fn jaccard(a: &[u32], b: &[u32], common: usize) -> f32 {
+    let union = a.len() + b.len() - common;
+    if union == 0 {
+        0.0
+    } else {
+        common as f32 / union as f32
+    }
+}
+
+/// Topological overlap of every edge: the Jaccard similarity of its ends' neighbour lists, in
+/// parallel. Edges must be unique, with endpoints below `node_count`.
+pub fn topological_overlaps(node_count: usize, from: &[u32], to: &[u32]) -> Vec<f32> {
     let (offsets, flat) = build_adjacency_csr(node_count, from, to);
-    // Dense neighborhoods are cheaper to intersect wordwise. Sparse lists stay
-    // in CSR; this also avoids an O(n^2) allocation for large sparse graphs.
+    // Intersecting long lists is faster word by word as bitmaps. Only high-degree nodes get one,
+    // to avoid O(n^2) memory on large sparse graphs.
     let words = node_count.div_ceil(64);
     let mut bit_offsets = vec![usize::MAX; node_count];
     let mut bit_words = 0usize;
     for u in 0..node_count {
         if offsets[u + 1] - offsets[u] >= words.saturating_mul(2).max(64)
-            && bit_words.saturating_add(words) <= 512 * 1024 * 1024
+            && bit_words.saturating_add(words) <= MAX_BITMAP_WORDS
         {
             bit_offsets[u] = bit_words;
             bit_words += words;
@@ -402,37 +397,24 @@ fn overlaps(node_count: usize, from: &[u32], to: &[u32]) -> Vec<f32> {
                     .count(),
                 (false, false) => count_common(a, b),
             };
-            let union = a.len() + b.len() - inter;
-            if union == 0 {
-                0.0
-            } else {
-                inter as f32 / union as f32
-            }
+            jaccard(a, b, inter)
         })
         .collect()
 }
 
-/// Exact RECAST topological overlap for every edge in a canonical graph.
-pub fn topological_overlaps(node_count: usize, from: &[u32], to: &[u32]) -> Vec<f32> {
-    overlaps(node_count, from, to)
-}
+/// [`topological_overlaps`] on the current thread, without bitmaps.
 fn overlaps_serial(node_count: usize, from: &[u32], to: &[u32]) -> Vec<f32> {
     let (offsets, flat) = build_adjacency_csr(node_count, from, to);
     (0..from.len())
         .map(|i| {
             let a = &flat[offsets[from[i] as usize]..offsets[from[i] as usize + 1]];
             let b = &flat[offsets[to[i] as usize]..offsets[to[i] as usize + 1]];
-            let inter = count_common(a, b);
-            let union = a.len() + b.len() - inter;
-            if union == 0 {
-                0.0
-            } else {
-                inter as f32 / union as f32
-            }
+            jaccard(a, b, count_common(a, b))
         })
         .collect()
 }
 
+/// Common elements larger than `threshold`.
 fn count_common_after(a: &[u32], b: &[u32], threshold: u32) -> usize {
     count_common(
         &a[a.partition_point(|&node| node <= threshold)..],
@@ -440,60 +422,43 @@ fn count_common_after(a: &[u32], b: &[u32], threshold: u32) -> usize {
     )
 }
 
-/// Exact local clustering coefficients using RECAST's canonical CSR adjacency
-/// and sorted-set intersection kernel.
+/// Fraction of a node's neighbour pairs that are themselves connected (0 with fewer than two
+/// neighbours). Each link is counted once, from its lower endpoint.
+fn node_clustering(offsets: &[usize], flat: &[u32], node: usize) -> f64 {
+    let neighbors = &flat[offsets[node]..offsets[node + 1]];
+    let degree = neighbors.len();
+    if degree < 2 {
+        return 0.0;
+    }
+    let links: usize = neighbors
+        .iter()
+        .map(|&neighbor| {
+            let other = &flat[offsets[neighbor as usize]..offsets[neighbor as usize + 1]];
+            count_common_after(neighbors, other, neighbor)
+        })
+        .sum();
+    2.0 * links as f64 / (degree * (degree - 1)) as f64
+}
+
+/// Local clustering coefficient of every node, in parallel.
 pub fn local_clustering_coefficients(node_count: usize, from: &[u32], to: &[u32]) -> Vec<f64> {
     let (offsets, flat) = build_adjacency_csr(node_count, from, to);
     (0..node_count)
         .into_par_iter()
-        .map(|node| {
-            let neighbors = &flat[offsets[node]..offsets[node + 1]];
-            let degree = neighbors.len();
-            if degree < 2 {
-                return 0.0;
-            }
-            let links: usize = neighbors
-                .iter()
-                .map(|&neighbor| {
-                    let other = &flat[offsets[neighbor as usize]..offsets[neighbor as usize + 1]];
-                    count_common_after(neighbors, other, neighbor)
-                })
-                .sum();
-            2.0 * links as f64 / (degree * (degree - 1)) as f64
-        })
+        .map(|node| node_clustering(&offsets, &flat, node))
         .collect()
 }
 
+/// [`local_clustering_coefficients`] on the current thread.
 fn local_clustering_coefficients_serial(node_count: usize, from: &[u32], to: &[u32]) -> Vec<f64> {
     let (offsets, flat) = build_adjacency_csr(node_count, from, to);
     (0..node_count)
-        .map(|node| {
-            let neighbors = &flat[offsets[node]..offsets[node + 1]];
-            let degree = neighbors.len();
-            if degree < 2 {
-                return 0.0;
-            }
-            let links: usize = neighbors
-                .iter()
-                .map(|&neighbor| {
-                    let other = &flat[offsets[neighbor as usize]..offsets[neighbor as usize + 1]];
-                    count_common_after(neighbors, other, neighbor)
-                })
-                .sum();
-            2.0 * links as f64 / (degree * (degree - 1)) as f64
-        })
+        .map(|node| node_clustering(&offsets, &flat, node))
         .collect()
 }
 
-/// Sorts node indices `0..degree.len()` by descending degree using counting
-/// sort: O(n + max_degree) rather than a comparison sort's O(n log n), and
-/// degree values here are small bounded integers (bounded by how many
-/// distinct contacts one node can have within a single day's event graph),
-/// so this is both asymptotically cheaper and touches `degree` sequentially
-/// instead of through a comparator's random-access indirection. Tie order
-/// among equal-degree nodes doesn't matter: `sample_expected_degree_edges`
-/// only relies on probabilities being non-increasing along the scan, and
-/// equal-degree nodes are statistically exchangeable.
+/// Node ids by descending degree, by counting sort (degrees are small integers). The order
+/// among equal degrees does not matter to the sampler.
 fn sort_nodes_by_degree_desc(degree: &[usize]) -> Vec<u32> {
     let n = degree.len();
     let max_degree = degree.iter().copied().max().unwrap_or(0);
@@ -515,26 +480,16 @@ fn sort_nodes_by_degree_desc(degree: &[usize]) -> Vec<u32> {
     order
 }
 
-/// Miller & Hagberg (2011) fast expected-degree ("Chung-Lu") sampler: emits
-/// pair (u, v) independently with probability min(degree[u]*degree[v]/sum, 1)
-/// -- exactly the distribution the naive `for u { for v in (u+1).. {
-/// rng.gen_bool(p) } }` loop draws from -- but in O(node_count + edges
-/// emitted) expected time instead of O(node_count^2). A degree-product null
-/// model visits every possible pair regardless of how sparse the *actual*
-/// contact graph is, which dominated RECAST's wall time at realistic
-/// node_count (see git history for the perf profile that motivated this).
+/// Draws a random graph where the edge `(u, v)` appears independently with probability
+/// `min(degree[u] * degree[v] / sum, 1)` (the Chung-Lu model), calling `emit` for each edge,
+/// endpoints in no particular order.
 ///
-/// The trick: process nodes in descending-degree order, so for a fixed row
-/// `u` the per-pair probability is non-increasing as the scan moves right.
-/// That lets a geometric-distributed jump land directly on the next
-/// candidate `v` at a rate bounded by the *previous* landed pair's true
-/// probability `p` (valid since probabilities only shrink from there), then
-/// thin that candidate via acceptance-rejection against its own true
-/// probability `q` -- reproducing independent per-pair Bernoulli(p_uv)
-/// draws without visiting the (typically overwhelming) majority of pairs
-/// that would have been rejected anyway. `emit` receives original node ids,
-/// not sorted positions, and is called once per accepted pair with u < v
-/// already guaranteed false -- callers must canonicalize if they need u < v.
+/// Uses the Miller-Hagberg (2011) method, which takes O(nodes + edges) instead of testing every
+/// pair:
+///
+/// 1. Visit nodes by descending degree, so along a row the probability only decreases.
+/// 2. Jump ahead by a geometric step using the last probability `p`.
+/// 3. Accept the node landed on with probability `q / p`, `q` being its true probability.
 fn sample_expected_degree_edges(
     node_count: usize,
     degree: &[usize],
@@ -550,8 +505,8 @@ fn sample_expected_degree_edges(
     sample_ordered_edges(&order, &seq, sum, rng, emit);
 }
 
-/// Sample an expected-degree graph with the same Chung-Lu distribution used
-/// by RECAST's RND kernel.
+/// A random graph with expected degrees `degree`, drawn as RECAST's null model does. Returns
+/// sorted edges.
 pub fn expected_degree_graph(degree: &[usize], seed: u64) -> (Vec<u32>, Vec<u32>) {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
     let sum: usize = degree.iter().sum();
@@ -563,6 +518,8 @@ pub fn expected_degree_graph(degree: &[usize], seed: u64) -> (Vec<u32>, Vec<u32>
     values.into_iter().unzip()
 }
 
+/// [`sample_expected_degree_edges`] for nodes already sorted: `seq[i]` is the degree of node
+/// `order[i]`, non-increasing.
 fn sample_ordered_edges(
     order: &[u32],
     seq: &[f64],
@@ -603,9 +560,8 @@ fn sample_ordered_edges(
     }
 }
 
-/// Paper RND: sample pair (i,j) with p_ij = d_i*d_j / sum_k d_k.
-/// As in the paper, this preserves the degree distribution in expectation,
-/// rather than preserving every realization's degrees exactly.
+/// The paper's RND: a random graph with `p_ij = d_i * d_j / sum(d)`, where `d` are the degrees
+/// in `event`. Degrees are preserved on average, not exactly.
 pub fn rnd(
     node_count: usize,
     event: &FxHashSet<Edge>,
@@ -624,6 +580,7 @@ pub fn rnd(
     result
 }
 
+/// The paper's T-RND: [`rnd`] applied to each day independently.
 pub fn t_rnd(
     node_count: usize,
     temporal: &TemporalEvents,
@@ -645,7 +602,7 @@ pub fn t_rnd(
     }
 }
 
-/// Standalone paper-RND generator for one simple event graph.
+/// [`rnd`] on an edge list; returns sorted edges.
 pub fn rnd_graph(
     node_count: usize,
     edge_from: &[u32],
@@ -663,7 +620,7 @@ pub fn rnd_graph(
     values.into_iter().unzip()
 }
 
-/// Standalone T-RND generator for a flattened temporal graph.
+/// [`t_rnd`] on flattened daily graphs (see [`TemporalGraphOutput`]).
 pub fn t_rnd_graph(
     node_count: usize,
     window_starts_ms: &[i64],
@@ -695,6 +652,7 @@ pub fn t_rnd_graph(
     ))
 }
 
+/// The value exceeded with probability `p_rnd` among `values` (sorts them); 1 if empty.
 fn threshold(values: &mut [f32], p_rnd: f64) -> f64 {
     if values.is_empty() {
         return 1.0;
@@ -704,6 +662,8 @@ fn threshold(values: &mut [f32], p_rnd: f64) -> f64 {
         .saturating_sub(1)
         .min(values.len() - 1)] as f64
 }
+/// 0 Friends (both high), 1 Bridges (persistence only), 2 Acquaintances (overlap only),
+/// 3 Random.
 fn relationship_class(p: f32, o: f32, pt: f64, ot: f64) -> u8 {
     match (p as f64 > pt, o as f64 > ot) {
         (true, true) => 0,
@@ -713,6 +673,7 @@ fn relationship_class(p: f32, o: f32, pt: f64, ot: f64) -> u8 {
     }
 }
 
+/// One entry per pair that ever met, plus the thresholds used to classify them.
 pub struct RecastOutput {
     pub edge_from: Vec<u32>,
     pub edge_to: Vec<u32>,
@@ -723,8 +684,7 @@ pub struct RecastOutput {
     pub overlap_threshold: f64,
     pub time_steps: usize,
 }
-/// Generate all replica/window random graphs in one flat Rayon stage.  The
-/// result is reassembled in replica/window order, independent of scheduling.
+/// The random graphs of every replica, generated in parallel over `(replica, day)`.
 fn random_replicas(
     node_count: usize,
     temporal: &TemporalEvents,
@@ -759,6 +719,9 @@ fn random_replicas(
         .collect()
 }
 
+/// Classification from random graphs that are all held in memory, also returning their
+/// persistence and overlap values. Used by validation and as the reference for
+/// [`classify_events_streaming`].
 fn classify_events_with_randoms(
     node_count: usize,
     temporal: &TemporalEvents,
@@ -783,9 +746,8 @@ fn classify_events_with_randoms(
             Vec::new(),
         );
     }
-    let topological_overlap = overlaps(node_count, &edge_from, &edge_to);
-    // Replica-level tasks own their aggregation and serial overlap calculation;
-    // this avoids nesting Rayon work beneath the flat replica/window stage.
+    let topological_overlap = topological_overlaps(node_count, &edge_from, &edge_to);
+    // One task per replica, each working serially.
     let null_metrics: Vec<_> = randoms
         .par_iter()
         .map(|random| {
@@ -823,8 +785,9 @@ fn classify_events_with_randoms(
     )
 }
 
-/// Exact tail selection: retain enough values for any realized edge count,
-/// then partition instead of sorting the full null distribution.
+/// The extreme values of a stream too large to keep, enough to read one quantile exactly.
+///
+/// Only the `keep` values on the side of the quantile (largest for `p <= 0.5`) are retained.
 struct NullTail {
     values: Vec<f32>,
     total: usize,
@@ -843,9 +806,10 @@ impl NullTail {
             upper,
         }
     }
+    /// Adds values.
     fn extend(&mut self, values: &[f32]) {
         self.total += values.len();
-        // Bound transient storage as well as retained storage.
+        // In chunks, so the buffer never grows far past what is kept.
         for chunk in values.chunks(65_536) {
             self.values.extend_from_slice(chunk);
             if self.values.len() > self.keep.saturating_mul(2).max(65_536) {
@@ -853,6 +817,7 @@ impl NullTail {
             }
         }
     }
+    /// Drops everything outside the `keep` most extreme values.
     fn trim(&mut self) {
         if self.values.len() > self.keep {
             let upper = self.upper;
@@ -866,6 +831,7 @@ impl NullTail {
             self.values.truncate(self.keep);
         }
     }
+    /// Same value as [`threshold`] over everything added; `p` must be the one given to `new`.
     fn threshold(&mut self, p: f64) -> f64 {
         if self.total == 0 {
             return 1.0;
@@ -901,6 +867,7 @@ impl NullTail {
     }
 }
 
+/// Same value as [`threshold`], from counts per `f32` bit pattern.
 fn histogram_threshold(histogram: &FxHashMap<u32, usize>, p: f64) -> f64 {
     let total: usize = histogram.values().sum();
     if total == 0 {
@@ -924,17 +891,51 @@ fn histogram_threshold(histogram: &FxHashMap<u32, usize>, p: f64) -> f64 {
     unreachable!()
 }
 
-/// Each replica keeps its own workspace and returns only threshold summaries.
 #[cfg(feature = "recast-roaring-persistence")]
 #[path = "recast_persistence.rs"]
 mod roaring_persistence;
 
 #[cfg(feature = "recast-roaring-persistence")]
-type SamplingDay = (Vec<u32>, Vec<f64>, usize);
+use roaring_persistence::{null_aggregate, observed_aggregate};
 
-#[cfg(feature = "recast-roaring-persistence")]
-type Aggregate = (Vec<u32>, Vec<u32>, Vec<f32>);
+/// Union of the observed daily graphs with each edge's persistence.
+#[cfg(not(feature = "recast-roaring-persistence"))]
+fn observed_aggregate(_node_count: usize, events: &[FxHashSet<Edge>]) -> Aggregate {
+    aggregate(events)
+}
 
+/// Draws one replica of all days and aggregates it.
+#[cfg(not(feature = "recast-roaring-persistence"))]
+fn null_aggregate(
+    _node_count: usize,
+    sampling: &[SamplingDay],
+    replica: usize,
+    seed: u64,
+) -> Aggregate {
+    let started = Instant::now();
+    let counts = sampling
+        .par_iter()
+        .enumerate()
+        .fold(
+            FxHashMap::default,
+            |mut counts, (window, (order, seq, sum))| {
+                let mut rng = Xoshiro256PlusPlus::seed_from_u64(stream_seed(seed, replica, window));
+                sample_ordered_edges(order, seq, *sum, &mut rng, |a, b| {
+                    *counts.entry(edge(a, b)).or_insert(0usize) += 1;
+                });
+                counts
+            },
+        )
+        .reduce(FxHashMap::default, merge_counts);
+    profile("null_sample_aggregate", started, counts.len());
+    let started = Instant::now();
+    let result = aggregate_from_counts(counts, sampling.len(), |p| p as f32);
+    profile("null_order", started, result.0.len());
+    result
+}
+
+/// Classification that keeps no random graph: each replica is reduced to a histogram of
+/// persistence values and the tail of its overlaps as soon as it is drawn.
 fn classify_events_streaming(
     node_count: usize,
     temporal: TemporalEvents,
@@ -943,11 +944,7 @@ fn classify_events_streaming(
     seed: u64,
 ) -> RecastOutput {
     let started = Instant::now();
-    #[cfg(feature = "recast-roaring-persistence")]
-    let (edge_from, edge_to, persistence) =
-        roaring_persistence::observed_aggregate(node_count, &temporal.events);
-    #[cfg(not(feature = "recast-roaring-persistence"))]
-    let (edge_from, edge_to, persistence) = aggregate(&temporal.events);
+    let (edge_from, edge_to, persistence) = observed_aggregate(node_count, &temporal.events);
     profile("observed_aggregate", started, edge_from.len());
     let time_steps = temporal.events.len();
     if edge_from.is_empty() {
@@ -963,7 +960,7 @@ fn classify_events_streaming(
         };
     }
     let started = Instant::now();
-    let sampling: Vec<_> = temporal
+    let sampling: Vec<SamplingDay> = temporal
         .events
         .par_iter()
         .map(|event| {
@@ -978,88 +975,60 @@ fn classify_events_streaming(
             (order, seq, sum)
         })
         .collect();
-    // The null sampler needs degrees, not the original event edge sets.
+    // The null sampler needs only the degrees, so free the event sets.
     drop(temporal);
     profile("sampling_metadata", started, edge_from.len());
     let started = Instant::now();
-    let topological_overlap = overlaps(node_count, &edge_from, &edge_to);
+    let topological_overlap = topological_overlaps(node_count, &edge_from, &edge_to);
     profile("observed_overlap", started, edge_from.len());
+
     let replicas = replicas.max(1);
-    let max_values = node_count.saturating_mul(node_count.saturating_sub(1)) / 2;
-    let mut null_overlap = NullTail::new(max_values.saturating_mul(replicas), p_rnd);
+    let max_pairs = node_count.saturating_mul(node_count.saturating_sub(1)) / 2;
+    let new_tail = || NullTail::new(max_pairs.saturating_mul(replicas), p_rnd);
     let mut persistence_histogram = FxHashMap::default();
-    // Replica streams are independent. Fixed sub-pools use all CPU cores but
-    // return only threshold summaries, so no worker retains another replica's
-    // random graph.
+    let mut null_overlap = new_tail();
+    // One thread and private Rayon pool per replica, rather than nested parallel iterators on
+    // the global pool: there, a worker waiting inside one replica steals a whole other replica,
+    // which measured up to 1.5x slower.
     let workers_per_replica = rayon::current_num_threads().div_ceil(replicas).max(1);
     thread::scope(|scope| {
         let (sender, receiver) = mpsc::channel();
         for replica in 0..replicas {
             let sender = sender.clone();
             let sampling = &sampling;
+            let new_tail = &new_tail;
             scope.spawn(move || {
                 let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(workers_per_replica)
                     .build()
-                    .unwrap();
-                #[cfg(feature = "recast-roaring-persistence")]
-                let (from, to, persistence) = pool.install(|| {
-                    roaring_persistence::null_aggregate(node_count, sampling, replica, seed)
-                });
-                #[cfg(not(feature = "recast-roaring-persistence"))]
-                let (from, to, persistence) = {
-                    let started = Instant::now();
-                    let counts = pool.install(|| {
-                        sampling
-                            .par_iter()
-                            .enumerate()
-                            .fold(
-                                FxHashMap::default,
-                                |mut counts, (window, (order, seq, sum))| {
-                                    let mut rng = Xoshiro256PlusPlus::seed_from_u64(stream_seed(
-                                        seed, replica, window,
-                                    ));
-                                    sample_ordered_edges(order, seq, *sum, &mut rng, |a, b| {
-                                        *counts.entry(edge(a, b)).or_insert(0usize) += 1;
-                                    });
-                                    counts
-                                },
-                            )
-                            .reduce(FxHashMap::default, |mut left, right| {
-                                for (edge, count) in right {
-                                    *left.entry(edge).or_insert(0) += count;
-                                }
-                                left
-                            })
-                    });
-                    profile("null_sample_aggregate", started, counts.len());
-                    let started = Instant::now();
-                    let (from, to, persistence) = aggregate_from_counts(counts, time_steps);
-                    profile("null_order", started, from.len());
-                    (from, to, persistence)
-                };
+                    .expect("failed to start the replica thread pool");
+                let (from, to, persistence) =
+                    pool.install(|| null_aggregate(node_count, sampling, replica, seed));
                 let started = Instant::now();
-                let overlap = pool.install(|| overlaps(node_count, &from, &to));
+                let overlap = pool.install(|| topological_overlaps(node_count, &from, &to));
                 profile("null_overlap", started, from.len());
                 let started = Instant::now();
                 let mut histogram = FxHashMap::default();
                 for value in persistence {
                     *histogram.entry(value.to_bits()).or_insert(0usize) += 1;
                 }
-                let mut tail = NullTail::new(max_values.saturating_mul(replicas), p_rnd);
+                let mut tail = new_tail();
                 tail.extend(&overlap);
                 profile("null_tail", started, from.len());
-                sender.send((histogram, tail)).unwrap();
+                sender
+                    .send((histogram, tail))
+                    .expect("the receiver outlives the replica threads");
             });
         }
         drop(sender);
+        // Merged as they arrive, so finished replicas do not pile up in memory.
         for (histogram, tail) in receiver {
-            for (value, count) in histogram {
-                *persistence_histogram.entry(value).or_insert(0usize) += count;
-            }
+            persistence_histogram =
+                merge_counts(std::mem::take(&mut persistence_histogram), histogram);
             null_overlap.merge(tail);
         }
     });
+
     let started = Instant::now();
     let persistence_threshold = histogram_threshold(&persistence_histogram, p_rnd);
     let overlap_threshold = null_overlap.threshold(p_rnd);
@@ -1081,8 +1050,11 @@ fn classify_events_streaming(
     }
 }
 
-/// Faithful RECAST classification. Class codes: 0 Friends, 1 Bridges, 2 Acquaintances, 3 Random.
-#[allow(clippy::too_many_arguments)]
+/// Classifies every pair of users that ever met (see the module docs).
+///
+/// Users are `0..node_count`; `users`, `locations`, `starts`, `ends` describe the stays, in
+/// milliseconds. Class codes: 0 Friends, 1 Bridges, 2 Acquaintances, 3 Random. The same seed
+/// gives the same result on any number of threads.
 pub fn recast_classify(
     node_count: usize,
     users: &[u32],
@@ -1104,48 +1076,37 @@ pub fn recast_classify(
     classify_events_streaming(node_count, temporal, p_rnd, replicas, seed)
 }
 
-fn average_clustering(node_count: usize, event: &FxHashSet<Edge>) -> f64 {
+/// Signature of the parallel and serial clustering kernels.
+type ClusteringKernel = fn(usize, &[u32], &[u32]) -> Vec<f64>;
+
+/// Mean clustering coefficient over all nodes.
+fn average_clustering(node_count: usize, event: &FxHashSet<Edge>, kernel: ClusteringKernel) -> f64 {
     if node_count == 0 {
         return 0.0;
     }
     let (from, to): (Vec<_>, Vec<_>) = event.iter().copied().unzip();
-    local_clustering_coefficients(node_count, &from, &to)
-        .into_iter()
-        .sum::<f64>()
-        / node_count as f64
-}
-fn cumulative_clustering(node_count: usize, temporal: &TemporalEvents) -> Vec<f64> {
-    let mut aggregate = FxHashSet::default();
-    temporal
-        .events
-        .iter()
-        .map(|event| {
-            aggregate.extend(event.iter().copied());
-            average_clustering(node_count, &aggregate)
-        })
-        .collect()
-}
-fn average_clustering_serial(node_count: usize, event: &FxHashSet<Edge>) -> f64 {
-    if node_count == 0 {
-        return 0.0;
-    }
-    let (from, to): (Vec<_>, Vec<_>) = event.iter().copied().unzip();
-    let total: f64 = local_clustering_coefficients_serial(node_count, &from, &to)
-        .into_iter()
-        .sum();
+    let total: f64 = kernel(node_count, &from, &to).into_iter().sum();
     total / node_count as f64
 }
-fn cumulative_clustering_serial(node_count: usize, temporal: &TemporalEvents) -> Vec<f64> {
+
+/// Mean clustering of the union of days `0..=t`, for every `t`.
+fn cumulative_clustering(
+    node_count: usize,
+    temporal: &TemporalEvents,
+    kernel: ClusteringKernel,
+) -> Vec<f64> {
     let mut aggregate = FxHashSet::default();
     temporal
         .events
         .iter()
         .map(|event| {
             aggregate.extend(event.iter().copied());
-            average_clustering_serial(node_count, &aggregate)
+            average_clustering(node_count, &aggregate, kernel)
         })
         .collect()
 }
+
+/// Element-wise mean and population standard deviation of equally long series.
 fn mean_std(series: &[Vec<f64>]) -> (Vec<f64>, Vec<f64>) {
     if series.is_empty() {
         return (Vec::new(), Vec::new());
@@ -1166,6 +1127,7 @@ fn mean_std(series: &[Vec<f64>]) -> (Vec<f64>, Vec<f64>) {
         .collect();
     (means, std)
 }
+/// The daily graphs reduced to the edges `output` classified as Random.
 fn random_only_events(temporal: &TemporalEvents, output: &RecastOutput) -> TemporalEvents {
     let random: FxHashSet<Edge> = output
         .edge_from
@@ -1190,6 +1152,8 @@ fn random_only_events(temporal: &TemporalEvents, output: &RecastOutput) -> Tempo
     }
 }
 
+/// The classification plus the data of the paper's validation plots: observed and random
+/// metric values, and clustering over time, with all edges and with Random edges only.
 pub struct RecastValidationOutput {
     pub classification: RecastOutput,
     pub observed_persistence: Vec<f32>,
@@ -1204,7 +1168,8 @@ pub struct RecastValidationOutput {
     pub random_only_random_std: Vec<f64>,
     pub graph: TemporalGraphOutput,
 }
-#[allow(clippy::too_many_arguments)]
+
+/// [`recast_classify`] plus the validation series. Keeps every random graph in memory.
 pub fn validate_recast(
     node_count: usize,
     users: &[u32],
@@ -1220,17 +1185,25 @@ pub fn validate_recast(
     let randoms = random_replicas(node_count, &temporal, replicas, seed);
     let (classification, random_persistence, random_overlap) =
         classify_events_with_randoms(node_count, &temporal, p_rnd, &randoms);
-    let full_observed_clustering = cumulative_clustering(node_count, &temporal);
+    let full_observed_clustering =
+        cumulative_clustering(node_count, &temporal, local_clustering_coefficients);
     let full_series: Vec<_> = randoms
         .par_iter()
-        .map(|x| cumulative_clustering_serial(node_count, x))
+        .map(|x| cumulative_clustering(node_count, x, local_clustering_coefficients_serial))
         .collect();
     let (full_random_mean, full_random_std) = mean_std(&full_series);
     let observed_random = random_only_events(&temporal, &classification);
-    let random_only_observed_clustering = cumulative_clustering(node_count, &observed_random);
+    let random_only_observed_clustering =
+        cumulative_clustering(node_count, &observed_random, local_clustering_coefficients);
     let random_only_series: Vec<_> = randoms
         .par_iter()
-        .map(|x| cumulative_clustering_serial(node_count, &random_only_events(x, &classification)))
+        .map(|x| {
+            cumulative_clustering(
+                node_count,
+                &random_only_events(x, &classification),
+                local_clustering_coefficients_serial,
+            )
+        })
         .collect();
     let (random_only_random_mean, random_only_random_std) = mean_std(&random_only_series);
     RecastValidationOutput {
@@ -1263,13 +1236,14 @@ mod tests {
 
     #[test]
     fn raw_contact_metrics_match_triangle_fixture() {
-        let metrics = contact_graph_metrics(4, &[0, 0, 1, 2], &[1, 2, 2, 3]);
+        let (from, to) = ([0, 0, 1, 2], [1, 2, 2, 3]);
         assert_eq!(
-            metrics.clustering_coefficient,
+            local_clustering_coefficients(4, &from, &to),
             vec![1.0, 1.0, 1.0 / 3.0, 0.0]
         );
-        assert!((metrics.topological_overlap[0] - 1.0 / 3.0).abs() < 1e-6);
-        assert_eq!(metrics.topological_overlap[1..], [0.25, 0.25, 0.0]);
+        let overlaps = topological_overlaps(4, &from, &to);
+        assert!((overlaps[0] - 1.0 / 3.0).abs() < 1e-6);
+        assert_eq!(overlaps[1..], [0.25, 0.25, 0.0]);
     }
 
     #[test]
@@ -1285,7 +1259,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(overlaps(310, &from, &to), overlaps_serial(310, &from, &to));
+        assert_eq!(
+            topological_overlaps(310, &from, &to),
+            overlaps_serial(310, &from, &to)
+        );
     }
 
     #[test]
@@ -1371,12 +1348,8 @@ mod tests {
     }
     #[test]
     fn event_graphs_matches_naive_o_n_squared_reference_on_dense_overlaps() {
-        // Stress test for the swap_remove + index-sort rewrite of the sweep
-        // in `event_graphs`: many users at one location on one day, with
-        // heavily overlapping and staggered intervals (the exact shape that
-        // made a busy H3-cell/day bucket slow at 100M-row scale), compared
-        // against a straightforward O(n^2) all-pairs reference that doesn't
-        // rely on any sweep/expiry mechanics at all.
+        // Many users at one location with heavily overlapping, staggered stays, compared with
+        // a plain all-pairs check.
         let n = 400usize;
         let mut state = 0x2545_F491_4F6C_DD1Du64;
         let mut next = move || {
@@ -1433,11 +1406,8 @@ mod tests {
     }
     #[test]
     fn sample_expected_degree_edges_matches_theoretical_probabilities() {
-        // Empirical acceptance-frequency check for the Miller-Hagberg
-        // sampler against the exact per-pair Bernoulli(d_u*d_v/sum) model it
-        // replaces the naive O(n^2) loop for -- a wrong node/position
-        // mapping, counting-sort bug, or skip/thinning bug would shift these
-        // frequencies even though it might still "look like a graph".
+        // The sampler must include each pair with the same frequency as the direct model,
+        // Bernoulli(d_u * d_v / sum), which mistakes in its skipping or node mapping would shift.
         let node_count = 12;
         let degree = [8usize, 6, 6, 5, 4, 3, 3, 2, 2, 1, 1, 1];
         let sum: usize = degree.iter().sum();

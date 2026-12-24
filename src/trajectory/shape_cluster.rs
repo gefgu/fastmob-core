@@ -1,21 +1,22 @@
-//! Euclidean-eps DBSCAN over already-normalized shape-signature vectors
-//! (`shape_signature::distance_geometry_signature`), using the
-//! `linfa`/`linfa-clustering` dependency already available in this crate --
-//! deliberately *not* tracktable's own box/Chebyshev-metric DBSCAN, since
-//! signature values are already normalized to `[0,1]` and a plain Euclidean
-//! ball is the natural (and simpler) neighbourhood shape at that point.
+//! DBSCAN clustering of the shape signatures from [`super::shape_signature`].
+//!
+//! Signature values are already in `[0, 1]`, so a plain Euclidean radius is used (not
+//! tracktable's box metric).
 
 use linfa::DatasetBase;
 use linfa::traits::Transformer;
 use linfa_clustering::Dbscan;
 use ndarray015::Array2;
 
-/// Cluster a batch of already-computed shape signatures (one row per
-/// trajectory, same length for every row). Returns one label per row:
-/// a non-negative cluster id, or `-1` for DBSCAN noise (unclustered) --
-/// same convention as `fastmob.preprocessing.cluster`.
-pub fn cluster_shape_signatures(
-    signatures: &[Vec<f64>],
+/// Clusters shape signatures (one per trajectory, all of the same length).
+///
+/// Returns one label per signature: a cluster id from 0, or `-1` for noise. `epsilon` is the
+/// neighbourhood radius and `min_cluster_size` (at least 2) the number of neighbours that makes
+/// a dense point.
+///
+/// The values are converted to `f32` for the clustering.
+pub fn cluster_shape_signatures<S: AsRef<[f64]>>(
+    signatures: &[S],
     epsilon: f64,
     min_cluster_size: usize,
 ) -> Result<Vec<i64>, String> {
@@ -30,13 +31,13 @@ pub fn cluster_shape_signatures(
         return Err("epsilon must be > 0".to_string());
     }
 
-    let dim = signatures[0].len();
+    let dim = signatures[0].as_ref().len();
     let mut flat = Vec::with_capacity(n * dim);
     for sig in signatures {
+        let sig = sig.as_ref();
         if sig.len() != dim {
             return Err("all signatures must have the same length".to_string());
         }
-        // TODO(cleanup): shape signatures are narrowed from f64 to f32 before DBSCAN: check that this does not change cluster membership.
         flat.extend(sig.iter().map(|&v| v as f32));
     }
 

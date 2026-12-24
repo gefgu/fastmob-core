@@ -1,15 +1,22 @@
-use rayon::prelude::*;
+//! Speed filter with optional loop removal, as in scikit-mobility.
 
-use crate::utils::helpers::{debug_assert_disjoint_ranges, debug_assert_unique_indices};
-
+use super::keep_mask::{keep_mask_for_indexed, keep_mask_for_ranges};
+use crate::constants::SECONDS_PER_HOUR;
 use crate::utils::haversine::haversine_km;
+use crate::utils::timestamp::Timestamp;
 
+/// Parameters of the filter.
 #[derive(Clone, Copy)]
 pub struct FilterConfig {
+    /// Speed above which a point is dropped.
     pub max_speed_kmh: f64,
+    /// Also run loop removal.
     pub include_loops: bool,
+    /// Speed above which an excursion counts as a loop.
     pub speed_kmh: f64,
+    /// How many points ahead a loop may span.
     pub max_loop: usize,
+    /// A point counts as "back" when closer than this fraction of the farthest distance.
     pub ratio_max: f64,
 }
 
@@ -31,10 +38,17 @@ impl FilterConfig {
     }
 }
 
-fn filter_user_slice_into(
+/// Flags one user's points into `keep`.
+///
+/// 1. Speed filter: drop a point reached from the last kept point faster than `max_speed_kmh`,
+///    or with the same timestamp.
+/// 2. If `include_loops`, loop removal: when a trajectory jumps out and comes back within
+///    `max_loop` points (to less than `ratio_max` of the farthest distance) faster than
+///    `speed_kmh`, drop the farthest point.
+fn filter_user_slice_into<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     config: &FilterConfig,
     keep: &mut [bool],
 ) {
@@ -43,6 +57,7 @@ fn filter_user_slice_into(
     debug_assert_eq!(times.len(), n);
     debug_assert_eq!(keep.len(), n);
 
+    // 1. Compare each point with the last one kept.
     keep.fill(true);
     if n == 0 {
         return;
@@ -58,13 +73,13 @@ fn filter_user_slice_into(
             break;
         }
 
-        let dt = times[j] - times[i];
+        let dt = times[j].to_seconds() - times[i].to_seconds();
         let dist = haversine_km(lats[i], lngs[i], lats[j], lngs[j]);
 
         let should_remove = if dt == 0.0 {
             true
         } else {
-            dist / dt * 3600.0 > config.max_speed_kmh
+            dist / dt * SECONDS_PER_HOUR > config.max_speed_kmh
         };
 
         if should_remove {
@@ -78,6 +93,7 @@ fn filter_user_slice_into(
         return;
     }
 
+    // 2. Loop removal, over the points that survived.
     let kept_idx: Vec<usize> = (0..n).filter(|&k| keep[k]).collect();
     let m = kept_idx.len();
 
@@ -98,10 +114,11 @@ fn filter_user_slice_into(
         dr_dt.extend((1..=ahead).map(|j| {
             let orig_j = kept_idx[ci + j];
             let dist = haversine_km(lats[orig_i], lngs[orig_i], lats[orig_j], lngs[orig_j]);
-            let dt = times[orig_j] - times[orig_i];
+            let dt = times[orig_j].to_seconds() - times[orig_i].to_seconds();
             (dist, dt)
         }));
 
+        // The farthest of the next points...
         let imax = dr_dt
             .iter()
             .enumerate()
@@ -112,6 +129,7 @@ fn filter_user_slice_into(
         let max_dist = dr_dt[imax].0;
         let threshold = max_dist * config.ratio_max;
 
+        // ...and the first point after it that has come back.
         let imin = match (imax..dr_dt.len()).find(|&k| dr_dt[k].0 < threshold) {
             Some(k) => k,
             None => {
@@ -124,7 +142,7 @@ fn filter_user_slice_into(
             .iter()
             .fold((0.0, 0.0), |acc, &(d, t)| (acc.0 + d, acc.1 + t));
 
-        if total_dt > 0.0 && total_dr / total_dt * 3600.0 > config.speed_kmh {
+        if total_dt > 0.0 && total_dr / total_dt * SECONDS_PER_HOUR > config.speed_kmh {
             let to_drop = kept_idx[ci + 1 + imax];
             drop_original_idx[to_drop] = true;
         } else {
@@ -140,243 +158,51 @@ fn filter_user_slice_into(
     }
 }
 
-pub fn filter_trajectory_impl(
+/// Keep flag of every row, for users given as `(start, end)` row ranges.
+///
+/// # Panics
+///
+/// If two ranges overlap, or a range is reversed or lies outside the rows.
+pub fn filter_trajectory_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     ranges: &[(usize, usize)],
     config: &FilterConfig,
 ) -> Vec<bool> {
-    let n = latitudes.len();
-    debug_assert_disjoint_ranges(n, ranges);
-    let mut mask = vec![true; n];
-
-    let mask_addr = mask.as_mut_ptr() as usize;
-    ranges.par_iter().for_each(|&(start, end)| {
-        let user_len = end - start;
-        // SAFETY: `ranges` are the per-user row ranges, which do not overlap and lie within `n`
-        // (see `debug_assert_disjoint_ranges`), so each thread gets a distinct sub-slice.
-        let user_mask = unsafe {
-            std::slice::from_raw_parts_mut((mask_addr as *mut bool).add(start), user_len)
-        };
-        filter_user_slice_into(
-            &latitudes[start..end],
-            &longitudes[start..end],
-            &timestamps_s[start..end],
-            config,
-            user_mask,
-        );
-    });
-
-    mask
+    keep_mask_for_ranges(
+        latitudes,
+        longitudes,
+        timestamps,
+        ranges,
+        |lats, lngs, times, keep| filter_user_slice_into(lats, lngs, times, config, keep),
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn filter_user_slice_indexed(
-    lats: &[f64],
-    lngs: &[f64],
-    times: &[f64],
-    user_indices: &[usize],
-    config: &FilterConfig,
-    keep: &mut Vec<bool>,
-    kept_idx: &mut Vec<usize>,
-    dr_dt: &mut Vec<(f64, f64)>,
-    drop_local_idx: &mut Vec<bool>,
-) {
-    let n = user_indices.len();
-    keep.clear();
-    keep.resize(n, true);
-    if n == 0 {
-        return;
-    }
-
-    let mut i = 0usize;
-    loop {
-        let mut j = i + 1;
-        while j < n && !keep[j] {
-            j += 1;
-        }
-        if j >= n {
-            break;
-        }
-
-        let orig_i = user_indices[i];
-        let orig_j = user_indices[j];
-
-        let dt = times[orig_j] - times[orig_i];
-        let dist = haversine_km(lats[orig_i], lngs[orig_i], lats[orig_j], lngs[orig_j]);
-
-        let should_remove = if dt == 0.0 {
-            true
-        } else {
-            dist / dt * 3600.0 > config.max_speed_kmh
-        };
-
-        if should_remove {
-            keep[j] = false;
-        } else {
-            i = j;
-        }
-    }
-
-    if !config.include_loops {
-        return;
-    }
-
-    kept_idx.clear();
-    kept_idx.extend((0..n).filter(|&k| keep[k]));
-    let m = kept_idx.len();
-
-    drop_local_idx.clear();
-    drop_local_idx.resize(n, false);
-
-    let mut ci = 0usize;
-    while ci + 1 < m {
-        let ahead = (config.max_loop).min(m - ci - 1);
-        if ahead == 0 {
-            ci += 1;
-            continue;
-        }
-
-        let local_i = kept_idx[ci];
-        let orig_i = user_indices[local_i];
-
-        dr_dt.clear();
-        dr_dt.extend((1..=ahead).map(|j| {
-            let local_j = kept_idx[ci + j];
-            let orig_j = user_indices[local_j];
-            let dist = haversine_km(lats[orig_i], lngs[orig_i], lats[orig_j], lngs[orig_j]);
-            let dt = times[orig_j] - times[orig_i];
-            (dist, dt)
-        }));
-
-        let imax = dr_dt
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.0.total_cmp(&b.1.0))
-            .map(|(idx, _)| idx)
-            .unwrap_or(0);
-
-        let max_dist = dr_dt[imax].0;
-        let threshold = max_dist * config.ratio_max;
-
-        let imin = match (imax..dr_dt.len()).find(|&k| dr_dt[k].0 < threshold) {
-            Some(k) => k,
-            None => {
-                ci += 1;
-                continue;
-            }
-        };
-
-        let (total_dr, total_dt) = dr_dt[..imin]
-            .iter()
-            .fold((0.0, 0.0), |acc, &(d, t)| (acc.0 + d, acc.1 + t));
-
-        if total_dt > 0.0 && total_dr / total_dt * 3600.0 > config.speed_kmh {
-            let local_to_drop = kept_idx[ci + 1 + imax];
-            drop_local_idx[local_to_drop] = true;
-        } else {
-            ci += 1;
-        }
-        ci += 1;
-    }
-
-    for (idx, &should_drop) in drop_local_idx.iter().enumerate() {
-        if should_drop {
-            keep[idx] = false;
-        }
-    }
-}
-
-fn is_valid_indexed_filter_row(
-    lats: &[f64],
-    lngs: &[f64],
-    times: &[f64],
-    valid_rows: Option<&[bool]>,
-    idx: usize,
-) -> bool {
-    valid_rows.is_none_or(|valid| valid[idx])
-        && lats[idx].is_finite()
-        && lngs[idx].is_finite()
-        && times[idx].is_finite()
-}
-
-pub fn filter_trajectory_indexed_impl(
+/// [`filter_trajectory_impl`] for indexed input. Null and non-finite rows are dropped.
+///
+/// `sorted_indices` should list each row at most once. A row listed for two users gets the flag
+/// of whichever thread writes last, so its value is unspecified; debug builds panic instead.
+///
+/// # Panics
+///
+/// If an index is not a row of `latitudes`, or `valid_rows` does not have one entry per row.
+pub fn filter_trajectory_indexed_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     sorted_indices: &[usize],
     ends: &[usize],
     valid_rows: Option<&[bool]>,
     config: &FilterConfig,
 ) -> Vec<bool> {
-    let n = latitudes.len();
-    debug_assert_unique_indices(n, sorted_indices);
-    debug_assert_eq!(longitudes.len(), n);
-    debug_assert_eq!(timestamps_s.len(), n);
-    debug_assert!(valid_rows.is_none_or(|valid| valid.len() == n));
-
-    let mut global_mask = vec![true; n];
-
-    let mask_addr = global_mask.as_mut_ptr() as usize;
-    (0..ends.len()).into_par_iter().for_each_init(
-        || {
-            (
-                Vec::<usize>::new(),
-                Vec::<bool>::new(),
-                Vec::<usize>::new(),
-                Vec::<(f64, f64)>::with_capacity(config.max_loop),
-                Vec::<bool>::new(),
-            )
-        },
-        |(valid_indices_buf, keep_buf, kept_idx_buf, dr_dt_buf, drop_local_idx_buf), i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
-            if start >= end {
-                return;
-            }
-
-            let user_indices = &sorted_indices[start..end];
-            valid_indices_buf.clear();
-            let mask_ptr = mask_addr as *mut bool;
-
-            for &idx in user_indices {
-                if is_valid_indexed_filter_row(latitudes, longitudes, timestamps_s, valid_rows, idx)
-                {
-                    valid_indices_buf.push(idx);
-                } else {
-                    // SAFETY: the row index comes from `sorted_indices`, which lists each row once (see
-                    // `debug_assert_unique_indices`) and was bounds-checked when the row was read, so no two threads
-                    // write to the same slot.
-                    unsafe {
-                        *mask_ptr.add(idx) = false;
-                    }
-                }
-            }
-
-            filter_user_slice_indexed(
-                latitudes,
-                longitudes,
-                timestamps_s,
-                valid_indices_buf,
-                config,
-                keep_buf,
-                kept_idx_buf,
-                dr_dt_buf,
-                drop_local_idx_buf,
-            );
-
-            for (local_idx, &keep) in keep_buf.iter().enumerate() {
-                let absolute_original_idx = valid_indices_buf[local_idx];
-                // SAFETY: the row index comes from `sorted_indices`, which lists each row once (see
-                // `debug_assert_unique_indices`) and was bounds-checked when the row was read, so no two threads
-                // write to the same slot.
-                unsafe {
-                    *mask_ptr.add(absolute_original_idx) = keep;
-                }
-            }
-        },
-    );
-
-    global_mask
+    keep_mask_for_indexed(
+        latitudes,
+        longitudes,
+        timestamps,
+        sorted_indices,
+        ends,
+        valid_rows,
+        |lats, lngs, times, keep| filter_user_slice_into(lats, lngs, times, config, keep),
+    )
 }

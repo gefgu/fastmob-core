@@ -1,30 +1,7 @@
-//! Named trajectory segmentation algorithms.
+//! Trajectory segmentation: give every row a segment id, restarting at 0 for each user.
 //!
-//! `fastmob.preprocessing.segment` exposes a `method=` string that resolves
-//! to a [`SegmentMethod`] variant carried by [`SegmentConfig`]. Unlike
-//! `simplify`/`filter` (which both produce a boolean keep-mask, i.e. a row
-//! *subset*), segmentation partitions rows without dropping any of them: the
-//! output is a per-row `segment_id` (`u32`) column aligned 1:1 with the
-//! input, restarting at `0` per user. This module's dispatch functions mirror
-//! `simplify/mod.rs`/`outliers/mod.rs`'s batched contiguous-range / indexed
-//! entry-point shape, but return `Vec<u32>` segment ids instead of
-//! `Vec<bool>` keep-masks.
-//!
-//! Six named algorithms ship, all ported from MovingPandas'
-//! `trajectory_splitter.py`: `AngleChange`, `ObservationGap`, `Speed`,
-//! `Stop`, `ValueChange`, and `Temporal` (the last is not a distinct Rust
-//! method — `fastmob/preprocessing/_segment.py::_prepare_temporal` builds an
-//! integer bucket-id array from a truncated datetime column and delegates to
-//! this module's `ValueChange` method with that array in place of an
-//! arbitrary column's values).
-//!
-//! MoveTK's Monotone/Model-based/Brownian-bridge segmentation strategies are
-//! intentionally out of scope: Monotone is a generic criterion-family
-//! rather than one algorithm, Model-based needs a
-//! real change-point/model-selection framework, and Brownian-bridge is a
-//! full probabilistic movement model — each a separate research-grade
-//! feature, while MovingPandas' 6 splitters already fully satisfy "a menu of
-//! segmentation criteria".
+//! No row is dropped. The criteria follow MovingPandas' `trajectory_splitter`. A "temporal"
+//! split needs no kernel of its own: pass each row's time bucket to `ValueChange`.
 
 pub mod angle_change;
 pub mod observation_gap;
@@ -33,60 +10,17 @@ pub mod stop;
 pub mod value_change;
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use rayon::prelude::*;
 
-use crate::utils::helpers::{debug_assert_disjoint_ranges, debug_assert_unique_indices};
+use crate::utils::helpers::{
+    assert_mask_len, debug_assert_unique_indices, is_valid_point, par_for_each_range_mut,
+    user_range,
+};
+pub use crate::utils::timestamp::{NULL_TIMESTAMP_MS, Timestamp};
 
-/// A timestamp column a segmentation kernel can read: seconds as `f64` (the original representation), or
-/// milliseconds as `i64`, which is what the Arrow adapters hold. The `i64` implementation lets the kernels
-/// read the column as it is, instead of materialising a seconds copy of every row first.
-pub trait Timestamp: Copy + Send + Sync {
-    /// `self - earlier`, in seconds.
-    fn seconds_since(self, earlier: Self) -> f64;
-    /// The timestamp in seconds since the epoch.
-    fn to_seconds(self) -> f64;
-    /// `false` for a null timestamp: NaN/infinite seconds, or the millisecond null sentinel.
-    fn is_usable(self) -> bool;
-}
-
-impl Timestamp for f64 {
-    fn seconds_since(self, earlier: Self) -> f64 {
-        self - earlier
-    }
-    fn to_seconds(self) -> f64 {
-        self
-    }
-    fn is_usable(self) -> bool {
-        self.is_finite()
-    }
-}
-
-/// Reserved `i64` millisecond value that marks a null timestamp (what the Python layer fills nulls with).
-pub const NULL_TIMESTAMP_MS: i64 = i64::MIN;
-
-impl Timestamp for i64 {
-    fn seconds_since(self, earlier: Self) -> f64 {
-        // The null sentinel behaves like the NaN the seconds path used: every comparison on it is false.
-        // `saturating_sub` only matters for absurd inputs; valid millisecond epochs never get near it.
-        if self == NULL_TIMESTAMP_MS || earlier == NULL_TIMESTAMP_MS {
-            return f64::NAN;
-        }
-        self.saturating_sub(earlier) as f64 / 1000.0
-    }
-    fn to_seconds(self) -> f64 {
-        if self == NULL_TIMESTAMP_MS {
-            return f64::NAN;
-        }
-        self as f64 / 1000.0
-    }
-    fn is_usable(self) -> bool {
-        self != NULL_TIMESTAMP_MS
-    }
-}
-
-/// The five shipped named segmentation algorithms (`Temporal` routes through
-/// `ValueChange`; see the module docs).
+/// The segmentation criterion; see the module of each for details.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentMethod {
     AngleChange,
@@ -108,8 +42,7 @@ impl SegmentMethod {
         }
     }
 
-    /// Whether the kernel reads latitude/longitude. The indexed path only copies the columns a
-    /// method reads; the match is exhaustive so a new method has to make this choice explicitly.
+    /// Whether the kernel reads latitude and longitude.
     fn reads_coordinates(self) -> bool {
         match self {
             SegmentMethod::AngleChange | SegmentMethod::Speed | SegmentMethod::Stop => true,
@@ -133,16 +66,13 @@ impl FromStr for SegmentMethod {
     }
 }
 
-/// Parameters for every shipped segmentation method. Only the field(s)
-/// relevant to `method` are used per call, mirroring `SimplifyConfig`'s /
-/// `OutlierConfig`'s flat carry-every-parameter shape.
+/// The method and its parameters. Only those the method uses matter.
 #[derive(Clone, Copy)]
 pub struct SegmentConfig {
     pub method: SegmentMethod,
     /// Minimum bearing change in degrees, used by `AngleChange`.
     pub min_angle_deg: f64,
-    /// Minimum incoming speed (km/h) at which a point is considered for
-    /// angle-change evaluation, used by `AngleChange`.
+    /// Slower points are ignored by `AngleChange`.
     pub angle_min_speed_kmh: f64,
     /// Time-gap threshold in seconds, used by `ObservationGap`.
     pub gap_s: f64,
@@ -150,20 +80,16 @@ pub struct SegmentConfig {
     pub speed_min_kmh: f64,
     /// Maximum "moving" speed in km/h, used by `Speed`.
     pub speed_max_kmh: f64,
-    /// Minimum non-moving run duration in seconds required to bracket a new
-    /// segment, used by `Speed`.
+    /// Shortest non-moving run that becomes its own segment, used by `Speed`.
     pub duration_s: f64,
-    /// Stop radius in km, used by `Stop` (forwarded to
-    /// `detect_stops_for_user`).
+    /// Stop radius in km, used by `Stop`.
     pub stop_radius_km: f64,
     /// Minimum stop duration in minutes, used by `Stop`.
     pub stop_minutes_for_a_stop: f64,
-    /// Gap threshold in minutes above which data is treated as missing,
-    /// used by `Stop`.
+    /// Gap in minutes above which data is treated as missing, used by `Stop`.
     pub stop_no_data_for_minutes: f64,
-    /// Minimum speed (km/h) used to trim trailing high-speed points from a
-    /// detected stop's end, used by `Stop`. `f64::INFINITY` disables
-    /// trimming.
+    /// Faster points are trimmed from the end of a stop, used by `Stop`. `f64::INFINITY`
+    /// disables this.
     pub stop_min_speed_kmh: f64,
 }
 
@@ -198,16 +124,10 @@ impl SegmentConfig {
     }
 }
 
-/// Run the configured algorithm over a single user's slice and return a
-/// `segment_id` array the same length as the slice, restarting at `0`.
+/// Segment ids of one user's `len` rows.
 ///
-/// `bucket_ids`, when present, is only consulted by `ValueChange` (and, by
-/// extension, `Temporal`, which is handled entirely in Python by building a
-/// bucket-id array and dispatching through `ValueChange`); if `ValueChange`
-/// is selected without a `bucket_ids` array, every point is assigned to
-/// segment `0` rather than panicking.
-/// `len` is the number of rows in the slice. Only `ValueChange` needs it (it reads no columns of its own when
-/// there are no bucket ids); for the other methods it must equal `times.len()`.
+/// A method that reads no column gets an empty slice for it. `ValueChange` without
+/// `bucket_ids` puts every row in segment 0.
 fn segment_user_slice<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
@@ -259,14 +179,14 @@ fn is_valid_segment_row<T: Timestamp>(
     valid_rows: Option<&[bool]>,
     idx: usize,
 ) -> bool {
-    valid_rows.is_none_or(|valid| valid[idx])
-        && lats[idx].is_finite()
-        && lngs[idx].is_finite()
-        && times[idx].is_usable()
+    is_valid_point(lats, lngs, valid_rows, idx) && times[idx].is_usable()
 }
 
-/// Batched, presorted-contiguous-ranges entry point (one call covers every
-/// user). Returns a `segment_id` array the same length as `latitudes`.
+/// Segment id of every row, for users given as `(start, end)` row ranges.
+///
+/// # Panics
+///
+/// If two ranges overlap, or a range is reversed or lies outside the rows.
 pub fn segment_trajectory_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
@@ -275,39 +195,31 @@ pub fn segment_trajectory_impl<T: Timestamp>(
     bucket_ids: Option<&[i64]>,
     config: &SegmentConfig,
 ) -> Vec<u32> {
-    let n = latitudes.len();
-    debug_assert_disjoint_ranges(n, ranges);
-    let mut out = vec![0u32; n];
-
-    let out_addr = out.as_mut_ptr() as usize;
-    ranges.par_iter().for_each(|&(start, end)| {
-        let user_len = end - start;
-        // SAFETY: `ranges` are the per-user row ranges, which do not overlap and lie within `n`
-        // (see `debug_assert_disjoint_ranges`), so each thread gets a distinct sub-slice.
-        let user_out =
-            unsafe { std::slice::from_raw_parts_mut((out_addr as *mut u32).add(start), user_len) };
-        let user_bucket_ids = bucket_ids.map(|ids| &ids[start..end]);
+    let mut out = vec![0u32; latitudes.len()];
+    par_for_each_range_mut(&mut out, ranges, |start, end, user_out| {
         user_out.copy_from_slice(&segment_user_slice(
             &latitudes[start..end],
             &longitudes[start..end],
             &timestamps[start..end],
-            user_bucket_ids,
-            user_len,
+            bucket_ids.map(|ids| &ids[start..end]),
+            end - start,
             config,
         ));
     });
-
     out
 }
 
-/// Batched, indexed entry point (one call covers every user, rows addressed
-/// through `sorted_indices`/`ends` rather than contiguous ranges). Handles
-/// nulls natively: rows failing `is_valid_segment_row` are excluded from
-/// the per-user algorithm input, but — unlike `simplify`/`outliers`'
-/// keep-mask outputs — every row still receives a `segment_id` in the
-/// output, since segmentation can never drop rows. An invalid row is
-/// assigned the most recently computed segment id for its user (carrying
-/// forward across the gap), defaulting to `0` if no valid row precedes it.
+/// [`segment_trajectory_impl`] for indexed input.
+///
+/// Null and non-finite rows are hidden from the criterion but still labelled, with the id of the
+/// user's previous usable row (0 if there is none).
+///
+/// `sorted_indices` should list each row at most once. A row listed for two users gets the id of
+/// whichever thread writes last, so its value is unspecified; debug builds panic instead.
+///
+/// # Panics
+///
+/// If an index is not a row of `latitudes`, or `valid_rows` does not have one entry per row.
 #[allow(clippy::too_many_arguments)]
 pub fn segment_trajectory_indexed_impl<T: Timestamp>(
     latitudes: &[f64],
@@ -323,14 +235,14 @@ pub fn segment_trajectory_indexed_impl<T: Timestamp>(
     debug_assert_unique_indices(n, sorted_indices);
     debug_assert_eq!(longitudes.len(), n);
     debug_assert_eq!(timestamps.len(), n);
-    debug_assert!(valid_rows.is_none_or(|valid| valid.len() == n));
+    assert_mask_len(valid_rows, n);
     debug_assert!(bucket_ids.is_none_or(|ids| ids.len() == n));
 
-    let mut global_out = vec![0u32; n];
+    // Atomics let threads write to scattered rows without `unsafe`, even if the caller repeats
+    // an index. A relaxed store costs the same as a plain one.
+    let global_out: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
 
-    let out_addr = global_out.as_mut_ptr() as usize;
-    // Only the columns the method reads are copied into the per-user buffers. Validity still looks at
-    // every coordinate column, so null/non-finite rows are excluded the same way for every method.
+    // Only the columns the method reads are copied; validity still checks all of them.
     let gather_coordinates = config.method.reads_coordinates();
     let gather_times = config.method.reads_times();
     (0..ends.len()).into_par_iter().for_each_init(
@@ -344,20 +256,18 @@ pub fn segment_trajectory_indexed_impl<T: Timestamp>(
             )
         },
         |(valid_flags_buf, lat_buf, lng_buf, time_buf, bucket_buf), i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
-            if start >= end {
+            let range = user_range(ends, i);
+            if range.is_empty() {
                 return;
             }
 
-            let user_indices = &sorted_indices[start..end];
+            let user_indices = &sorted_indices[range];
             valid_flags_buf.clear();
             lat_buf.clear();
             lng_buf.clear();
             time_buf.clear();
             bucket_buf.clear();
-            // Size the buffers once per user: growing them by doubling inside the push loop costs more
-            // than the gather itself on large users.
+            // Growing the buffers inside the loop costs more than the copying itself.
             let user_len = user_indices.len();
             valid_flags_buf.reserve(user_len);
             if gather_times {
@@ -370,8 +280,6 @@ pub fn segment_trajectory_indexed_impl<T: Timestamp>(
             if bucket_ids.is_some() {
                 bucket_buf.reserve(user_len);
             }
-            let out_ptr = out_addr as *mut u32;
-
             let mut valid_count = 0usize;
             for &idx in user_indices {
                 let is_valid =
@@ -409,25 +317,20 @@ pub fn segment_trajectory_indexed_impl<T: Timestamp>(
                     last_id = valid_ids[valid_pos];
                     valid_pos += 1;
                 }
-                // SAFETY: the row index comes from `sorted_indices`, which lists each row once (see
-                // `debug_assert_unique_indices`) and was bounds-checked when the row was read, so no two threads
-                // write to the same slot.
-                unsafe {
-                    *out_ptr.add(idx) = last_id;
-                }
+                global_out[idx].store(last_id, Ordering::Relaxed);
             }
         },
     );
 
-    global_out
+    global_out.into_iter().map(AtomicU32::into_inner).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The indexed entry point as it was before the gather only copied the columns a method reads:
-    /// every column gathered, buffers grown by `push`. Kept as the oracle for the optimised one.
+    /// A straightforward version of the indexed entry point, copying every column, to compare
+    /// against.
     #[allow(clippy::too_many_arguments)]
     fn indexed_reference<T: Timestamp>(
         lats: &[f64],
@@ -507,6 +410,62 @@ mod tests {
         )
     }
 
+    fn segment_indices(rows: &[usize], ends: &[usize], valid: Option<&[bool]>) -> Vec<u32> {
+        segment_trajectory_indexed_impl(
+            &[0.0; 4],
+            &[0.0; 4],
+            &[0.0, 1.0, 9000.0, 9001.0],
+            rows,
+            ends,
+            valid,
+            None,
+            &config(SegmentMethod::ObservationGap),
+        )
+    }
+
+    /// A row hidden by `valid_rows` is still labelled, so the write needs its own bounds check.
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn an_index_past_the_end_is_not_written() {
+        segment_indices(&[1 << 20], &[1], None);
+    }
+
+    #[test]
+    #[should_panic(expected = "valid_rows and coordinates must have the same length")]
+    fn a_mask_longer_than_the_rows_is_rejected() {
+        segment_indices(&[0], &[1], Some(&[true; 5]));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "appears more than once")]
+    fn debug_builds_reject_a_repeated_index() {
+        segment_indices(&[0, 0], &[1, 2], None);
+    }
+
+    /// Release builds do not check, so two users write the same row: allowed, and harmless.
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn a_repeated_index_is_not_undefined_behaviour() {
+        let rows: Vec<usize> = (0..4000).map(|i| i % 4).collect();
+        let ends: Vec<usize> = (1..=1000).map(|u| u * 4).collect();
+        // Every user writes the same ids, split at the long gap.
+        assert_eq!(segment_indices(&rows, &ends, None), [0, 0, 1, 1]);
+    }
+
+    #[test]
+    #[should_panic(expected = "overlaps a previous range")]
+    fn overlapping_ranges_are_rejected() {
+        segment_trajectory_impl(
+            &[0.0; 4],
+            &[0.0; 4],
+            &[0.0; 4],
+            &[(0, 3), (2, 4)],
+            None,
+            &config(SegmentMethod::ObservationGap),
+        );
+    }
+
     const METHODS: [SegmentMethod; 5] = [
         SegmentMethod::AngleChange,
         SegmentMethod::ObservationGap,
@@ -525,7 +484,7 @@ mod tests {
     }
 
     impl Data {
-        /// The timestamps as the `f64` seconds the kernels used to be given (null sentinel -> NaN).
+        /// The timestamps as `f64` seconds, null becoming NaN.
         fn times_s(&self) -> Vec<f64> {
             self.times_ms
                 .iter()

@@ -1,34 +1,18 @@
-//! Named trajectory outlier-detection algorithms.
+//! Outlier detection: flag points that are implausible given their neighbours.
 //!
-//! `fastmob.preprocessing.filter` exposes a `method=` string; the
-//! pre-existing `"speed"` method (with optional loop detection) keeps using
-//! `filter_traj.rs`'s standalone `FilterConfig` / `filter_trajectory_impl`
-//! pipeline completely unchanged, for exact backward compatibility. This
-//! module adds four *additional* named methods — `hampel`, `greedy`,
-//! `smart_greedy`, `zheng` — behind their own [`OutlierConfig`], dispatched
-//! the same way `simplify/mod.rs` dispatches its seven methods: one
-//! `method` enum, one flat config struct carrying every method's
-//! parameters, one per-user dispatch function, and batched
-//! contiguous-range / indexed entry points that return a boolean keep-mask.
-//!
-//! Output-Sensitive outlier detection is explicitly out of scope: it is
-//! MoveTK's largest/most complex detector, and
-//! Greedy + SmartGreedy + Zheng already cover the "fast heuristic" and
-//! "physics-based" niches this phase targets.
+//! The simple speed filter, with optional loop removal, is separate: see
+//! [`filter_traj`](super::filter_traj).
 
 pub mod greedy;
 pub mod hampel;
 pub mod zheng;
 
+use crate::utils::timestamp::Timestamp;
 use std::str::FromStr;
 
-use rayon::prelude::*;
+use super::keep_mask::{keep_mask_for_indexed, keep_mask_for_ranges};
 
-use crate::utils::helpers::{debug_assert_disjoint_ranges, debug_assert_unique_indices};
-
-/// The four shipped named outlier-detection algorithms, in addition to the
-/// pre-existing `"speed"` method (which stays on `filter_traj.rs`'s own
-/// `FilterConfig` pipeline).
+/// The detection algorithm; see the module of each for details.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutlierMethod {
     Hampel,
@@ -51,21 +35,17 @@ impl FromStr for OutlierMethod {
     }
 }
 
-/// Parameters for every shipped outlier method. Only the field(s) relevant
-/// to `method` are used per call, mirroring `SimplifyConfig`'s flat
-/// carry-every-parameter shape.
+/// The method and its parameters. Only those the method uses matter.
 #[derive(Clone, Copy)]
 pub struct OutlierConfig {
     pub method: OutlierMethod,
-    /// Centered rolling window length (points), used by `Hampel`.
+    /// Points in the centred rolling window, used by `Hampel`.
     pub window_size: usize,
-    /// Standard-deviation multiplier (scaled by 1.4826x MAD), used by
-    /// `Hampel`.
+    /// Allowed number of standard deviations (estimated from the MAD), used by `Hampel`.
     pub n_sigma: f64,
-    /// Maximum physically-consistent speed in km/h, used by `Greedy`,
-    /// `SmartGreedy`, and `Zheng`.
+    /// Fastest plausible speed, used by `Greedy`, `SmartGreedy` and `Zheng`.
     pub max_speed_kmh: f64,
-    /// Minimum consistent-run length required to keep a `Zheng` segment.
+    /// `Zheng` drops runs of plausible points that are not longer than this.
     pub min_seg_size: usize,
 }
 
@@ -87,12 +67,11 @@ impl OutlierConfig {
     }
 }
 
-/// Run the configured algorithm over a single user's slice and return a
-/// keep-mask the same length as the slice.
-fn outlier_user_slice(
+/// Keep flags of one user's points.
+fn outlier_user_slice<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     config: &OutlierConfig,
 ) -> Vec<bool> {
     match config.method {
@@ -109,124 +88,55 @@ fn outlier_user_slice(
     }
 }
 
-fn is_valid_outlier_row(
-    lats: &[f64],
-    lngs: &[f64],
-    times: &[f64],
-    valid_rows: Option<&[bool]>,
-    idx: usize,
-) -> bool {
-    valid_rows.is_none_or(|valid| valid[idx])
-        && lats[idx].is_finite()
-        && lngs[idx].is_finite()
-        && times[idx].is_finite()
-}
-
-/// Batched, presorted-contiguous-ranges entry point (one call covers every
-/// user). Returns a boolean keep-mask the same length as `latitudes`.
-pub fn outlier_trajectory_impl(
+/// Keep flag of every row, for users given as `(start, end)` row ranges.
+///
+/// # Panics
+///
+/// If two ranges overlap, or a range is reversed or lies outside the rows.
+pub fn outlier_trajectory_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     ranges: &[(usize, usize)],
     config: &OutlierConfig,
 ) -> Vec<bool> {
-    let n = latitudes.len();
-    debug_assert_disjoint_ranges(n, ranges);
-    let mut mask = vec![true; n];
-
-    let mask_addr = mask.as_mut_ptr() as usize;
-    ranges.par_iter().for_each(|&(start, end)| {
-        let user_len = end - start;
-        // SAFETY: `ranges` are the per-user row ranges, which do not overlap and lie within `n`
-        // (see `debug_assert_disjoint_ranges`), so each thread gets a distinct sub-slice.
-        let user_mask = unsafe {
-            std::slice::from_raw_parts_mut((mask_addr as *mut bool).add(start), user_len)
-        };
-        user_mask.copy_from_slice(&outlier_user_slice(
-            &latitudes[start..end],
-            &longitudes[start..end],
-            &timestamps_s[start..end],
-            config,
-        ));
-    });
-
-    mask
+    keep_mask_for_ranges(
+        latitudes,
+        longitudes,
+        timestamps,
+        ranges,
+        |lats, lngs, times, keep| {
+            keep.copy_from_slice(&outlier_user_slice(lats, lngs, times, config))
+        },
+    )
 }
 
-/// Batched, indexed entry point (one call covers every user, rows addressed
-/// through `sorted_indices`/`ends` rather than contiguous ranges). Handles
-/// nulls natively: rows failing `is_valid_outlier_row` are marked `false`
-/// in the output mask and excluded from the per-user algorithm input.
-pub fn outlier_trajectory_indexed_impl(
+/// [`outlier_trajectory_impl`] for indexed input. Null and non-finite rows are dropped.
+///
+/// `sorted_indices` should list each row at most once. A row listed for two users gets the flag
+/// of whichever thread writes last, so its value is unspecified; debug builds panic instead.
+///
+/// # Panics
+///
+/// If an index is not a row of `latitudes`, or `valid_rows` does not have one entry per row.
+pub fn outlier_trajectory_indexed_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     sorted_indices: &[usize],
     ends: &[usize],
     valid_rows: Option<&[bool]>,
     config: &OutlierConfig,
 ) -> Vec<bool> {
-    let n = latitudes.len();
-    debug_assert_unique_indices(n, sorted_indices);
-    debug_assert_eq!(longitudes.len(), n);
-    debug_assert_eq!(timestamps_s.len(), n);
-    debug_assert!(valid_rows.is_none_or(|valid| valid.len() == n));
-
-    let mut global_mask = vec![true; n];
-
-    let mask_addr = global_mask.as_mut_ptr() as usize;
-    (0..ends.len()).into_par_iter().for_each_init(
-        || {
-            (
-                Vec::<usize>::new(),
-                Vec::<f64>::new(),
-                Vec::<f64>::new(),
-                Vec::<f64>::new(),
-            )
+    keep_mask_for_indexed(
+        latitudes,
+        longitudes,
+        timestamps,
+        sorted_indices,
+        ends,
+        valid_rows,
+        |lats, lngs, times, keep| {
+            keep.copy_from_slice(&outlier_user_slice(lats, lngs, times, config))
         },
-        |(valid_indices_buf, lat_buf, lng_buf, time_buf), i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
-            if start >= end {
-                return;
-            }
-
-            let user_indices = &sorted_indices[start..end];
-            valid_indices_buf.clear();
-            lat_buf.clear();
-            lng_buf.clear();
-            time_buf.clear();
-            let mask_ptr = mask_addr as *mut bool;
-
-            for &idx in user_indices {
-                if is_valid_outlier_row(latitudes, longitudes, timestamps_s, valid_rows, idx) {
-                    valid_indices_buf.push(idx);
-                    lat_buf.push(latitudes[idx]);
-                    lng_buf.push(longitudes[idx]);
-                    time_buf.push(timestamps_s[idx]);
-                } else {
-                    // SAFETY: the row index comes from `sorted_indices`, which lists each row once (see
-                    // `debug_assert_unique_indices`) and was bounds-checked when the row was read, so no two threads
-                    // write to the same slot.
-                    unsafe {
-                        *mask_ptr.add(idx) = false;
-                    }
-                }
-            }
-
-            let keep = outlier_user_slice(lat_buf, lng_buf, time_buf, config);
-            for (local_idx, &keep_value) in keep.iter().enumerate() {
-                let absolute_original_idx = valid_indices_buf[local_idx];
-                // SAFETY: the row index comes from `sorted_indices`, which lists each row once (see
-                // `debug_assert_unique_indices`) and was bounds-checked when the row was read, so no two threads
-                // write to the same slot.
-                unsafe {
-                    *mask_ptr.add(absolute_original_idx) = keep_value;
-                }
-            }
-        },
-    );
-
-    global_mask
+    )
 }

@@ -1,4 +1,8 @@
-//! Exact persistence using bitmaps for first appearances and counters for repeats.
+//! Persistence counting with compressed bitmaps (feature `recast-roaring-persistence`).
+//!
+//! Most pairs meet on a single day, so each source node keeps a bitmap of the targets seen and
+//! an explicit counter only for those seen again. Set `FASTMOB_RECAST_PROFILE` to print
+//! statistics.
 
 use super::{Aggregate, Edge, SamplingDay, edge, profile, sample_ordered_edges, stream_seed};
 use rand::SeedableRng;
@@ -8,6 +12,7 @@ use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::time::{Duration, Instant};
 
+/// One day's edges as `source -> targets`.
 #[derive(Default)]
 struct Day(FxHashMap<u32, RoaringBitmap>);
 
@@ -17,6 +22,7 @@ impl Day {
     }
 }
 
+/// Day counts of one source node.
 #[derive(Default)]
 struct Row {
     // Targets without explicit counters have appeared exactly once.
@@ -25,6 +31,7 @@ struct Row {
 }
 
 impl Row {
+    /// Adds one day's targets.
     fn add(&mut self, targets: RoaringBitmap) {
         for target in &self.seen & &targets {
             *self.repeats.entry(target).or_insert(1) += 1;
@@ -33,6 +40,10 @@ impl Row {
     }
 }
 
+/// Counts, for every edge, the days it appears in.
+///
+/// Days are built a few at a time by `make_days` to bound memory, then folded into the rows in
+/// parallel, each block of rows owned by one task.
 fn reduce(
     nodes: usize,
     steps: usize,
@@ -46,7 +57,7 @@ fn reduce(
     for start in (0..steps).step_by(DAYS_PER_BATCH) {
         let clock = Instant::now();
         let days = make_days(start, (start + DAYS_PER_BATCH).min(steps));
-        // Bound daily staging and give each source row a single writer.
+        // Group targets by block of rows.
         let mut shards: Vec<Vec<_>> = (0..nodes.div_ceil(width)).map(|_| Vec::new()).collect();
         for day in days {
             for (source, targets) in day.0 {
@@ -105,6 +116,7 @@ fn reduce(
     (from, to, persistence)
 }
 
+/// [`Aggregate`] of the observed daily graphs.
 pub(super) fn observed_aggregate(nodes: usize, days: &[FxHashSet<Edge>]) -> Aggregate {
     reduce(nodes, days.len(), |start, end| {
         days[start..end]
@@ -120,6 +132,7 @@ pub(super) fn observed_aggregate(nodes: usize, days: &[FxHashSet<Edge>]) -> Aggr
     })
 }
 
+/// Draws one replica of all days and aggregates it.
 pub(super) fn null_aggregate(
     nodes: usize,
     sampling: &[SamplingDay],
@@ -169,7 +182,7 @@ mod tests {
             }
             assert_eq!(
                 null_aggregate(4, &days, replica, 42),
-                super::super::aggregate_from_counts(counts, days.len())
+                super::super::aggregate_from_counts(counts, days.len(), |p| p as f32)
             );
         }
     }

@@ -1,20 +1,27 @@
+//! STS-EPR model: DITRAS diaries (when to be away from home) combined with GeoSim's social
+//! choices (where to go), with a gravity model for individual exploration.
+//!
+//! Time is cut into independency windows. Within a window the agents run in parallel, reading
+//! the others' state as it was when the window opened; their moves are applied between windows.
+
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rayon::prelude::*;
 
+use crate::constants::SECONDS_PER_HOUR;
 use crate::models::geosim::{
-    GeoSimAgentState, GeoSimScratch, SocialMode, cosine_similarity_sparse, make_individual_return,
+    Action, GeoSimAgentState, GeoSimScratch, SocialMode, cdf_sample, draw_action_order,
+    make_individual_return, make_social_action,
 };
 use crate::models::od::CachedGravityOdRows;
-use crate::models::shared::{cdf_choice, derive_agent_seed};
+use crate::models::shared::{
+    collect_row_candidates, derive_agent_seed, sample_allowed_from_row, validate_starting_locs,
+};
 
+/// `(agent ids, latitudes, longitudes, timestamps in seconds)`, agent ids starting at 1.
 type StsEprResult = Result<(Vec<i64>, Vec<f64>, Vec<f64>, Vec<i64>), String>;
-const GRAVITY_REJECTION_ATTEMPTS: usize = 16;
 
-// ---------------------------------------------------------------------------
-// Diary state
-// ---------------------------------------------------------------------------
-
+/// An agent's position in its diary.
 struct DiaryState {
     diary_start: usize,
     diary_end: usize,
@@ -40,32 +47,34 @@ impl DiaryState {
         }
     }
 
+    /// Moves to the next entry and returns its time, or a time past `end_ts` if there is none.
     fn advance(&mut self, diary_timestamps: &[i64], end_ts: i64) -> i64 {
         self.diary_idx += 1;
-        self.current_ts(diary_timestamps).unwrap_or(end_ts + 3600)
+        self.current_ts(diary_timestamps)
+            .unwrap_or(end_ts + SECONDS_PER_HOUR as i64)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Per-agent state for the parallel window loop
-// ---------------------------------------------------------------------------
-
+/// Everything one agent mutates during a window, so agents can run in parallel.
+///
+/// Aligned to a cache line: neighbours are written by different threads, and the unaligned
+/// layout measured slower.
+#[repr(align(64))]
 struct AgentParData {
     rng: Xoshiro256PlusPlus,
     diary: DiaryState,
     scratch: GeoSimScratch,
     moves: Vec<(usize, i64)>,
-    // This agent's own copy of its social-graph edge arrays.
-    // Indices within these slices align with neighbor_indices.
+    // The agent's own copy of its friendship edges; the three vectors share indices.
     neighbor_indices: Vec<usize>,
     edge_sim: Vec<f64>,
     edge_upd: Vec<i64>,
 }
 
-// ---------------------------------------------------------------------------
-// Gravity-based individual exploration (scratch-ified)
-// ---------------------------------------------------------------------------
-
+/// An unvisited place, other than the current one and home, chosen by gravity.
+///
+/// Uses the cached OD rows when `od_rows` is given, otherwise the dense `n * n` `distances`
+/// (weight `relevance_origin * relevance_destination / distance²`, uniform if all are zero).
 fn sts_epr_exploration(
     agent: usize,
     agents: &[GeoSimAgentState],
@@ -83,43 +92,15 @@ fn sts_epr_exploration(
     if let Some(od_rows) = od_rows {
         let row = od_rows.get(src);
         if !row.is_empty() {
-            let total = row[row.len() - 1];
-            if total.is_finite() && total > 0.0 {
-                for _ in 0..GRAVITY_REJECTION_ATTEMPTS {
-                    let loc = cdf_choice(rng, &row);
-                    if visit_counts[loc] == 0 && loc != src && loc != home {
-                        return Some(loc);
-                    }
-                }
+            let allowed = |loc: usize| visit_counts[loc] == 0 && loc != src && loc != home;
+            if let Some(loc) = sample_allowed_from_row(rng, &row, allowed) {
+                return Some(loc);
             }
-            scratch.candidates.clear();
-            scratch.cdf.clear();
-            let mut prev = 0.0_f64;
-            let mut cumsum = 0.0_f64;
-            for (j, &value) in row.iter().enumerate() {
-                let weight = value - prev;
-                prev = value;
-                if visit_counts[j] == 0
-                    && j != src
-                    && j != home
-                    && weight.is_finite()
-                    && weight > 0.0
-                {
-                    scratch.candidates.push(j);
-                    cumsum += weight;
-                    scratch.cdf.push(cumsum);
-                }
-            }
+            collect_row_candidates(&row, allowed, &mut scratch.candidates, &mut scratch.cdf);
             if scratch.candidates.is_empty() {
                 return None;
             }
-            let total = scratch.cdf[scratch.cdf.len() - 1];
-            let threshold = rng.gen_range(0.0_f64..1.0) * total;
-            let idx = scratch
-                .cdf
-                .partition_point(|&v| v <= threshold)
-                .min(scratch.candidates.len() - 1);
-            return Some(scratch.candidates[idx]);
+            return Some(cdf_sample(rng, &scratch.candidates, &scratch.cdf));
         }
     }
 
@@ -147,138 +128,11 @@ fn sts_epr_exploration(
     if all_zero {
         return Some(scratch.candidates[rng.gen_range(0..scratch.candidates.len())]);
     }
-    let total = scratch.cdf[scratch.cdf.len() - 1];
-    let threshold = rng.gen_range(0.0_f64..1.0) * total;
-    let idx = scratch
-        .cdf
-        .partition_point(|&v| v <= threshold)
-        .min(scratch.candidates.len() - 1);
-    Some(scratch.candidates[idx])
+    Some(cdf_sample(rng, &scratch.candidates, &scratch.cdf))
 }
 
-// ---------------------------------------------------------------------------
-// Social action using per-agent owned edge data (parallel-safe)
-// ---------------------------------------------------------------------------
-
-fn update_edge_sim_local(
-    agent: usize,
-    agents: &[GeoSimAgentState],
-    neighbor_indices: &[usize],
-    edge_sim: &mut [f64],
-    edge_upd: &mut [i64],
-    current_ts: i64,
-    dt_update_s: i64,
-) {
-    for i in 0..neighbor_indices.len() {
-        if edge_upd[i] <= current_ts {
-            let nb = neighbor_indices[i];
-            edge_sim[i] = cosine_similarity_sparse(
-                &agents[agent].visited_locs,
-                &agents[agent].visit_counts,
-                &agents[nb].visited_locs,
-                &agents[nb].visit_counts,
-            );
-            edge_upd[i] = current_ts + dt_update_s;
-        }
-    }
-}
-
-fn make_social_action_local(
-    agent: usize,
-    agents: &[GeoSimAgentState],
-    neighbor_indices: &[usize],
-    edge_sim: &mut [f64],
-    edge_upd: &mut [i64],
-    mode: SocialMode,
-    rng: &mut impl Rng,
-    current_ts: i64,
-    dt_update_s: i64,
-    scratch: &mut GeoSimScratch,
-) -> Option<usize> {
-    if neighbor_indices.is_empty() {
-        return None;
-    }
-    update_edge_sim_local(
-        agent,
-        agents,
-        neighbor_indices,
-        edge_sim,
-        edge_upd,
-        current_ts,
-        dt_update_s,
-    );
-
-    scratch.sims.clear();
-    scratch.sims.extend_from_slice(edge_sim);
-
-    let contact_idx = if scratch.sims.iter().all(|&s| s == 0.0) {
-        rng.gen_range(0..scratch.sims.len())
-    } else {
-        let total: f64 = scratch.sims.iter().sum();
-        let threshold = rng.gen_range(0.0_f64..1.0) * total;
-        let mut cumsum = 0.0_f64;
-        let mut chosen = scratch.sims.len() - 1;
-        for (i, &w) in scratch.sims.iter().enumerate() {
-            cumsum += w;
-            if cumsum > threshold {
-                chosen = i;
-                break;
-            }
-        }
-        chosen
-    };
-    let contact = neighbor_indices[contact_idx];
-
-    let agent_counts = &agents[agent].visit_counts;
-    let contact_counts = &agents[contact].visit_counts;
-    let contact_locs = &agents[contact].visited_locs;
-    let agent_locs = &agents[agent].visited_locs;
-
-    scratch.candidates.clear();
-    scratch.cdf.clear();
-
-    match mode {
-        SocialMode::Exploration => {
-            let mut cumsum = 0.0_f64;
-            for &loc in contact_locs {
-                if agent_counts[loc] == 0 {
-                    scratch.candidates.push(loc);
-                    cumsum += contact_counts[loc] as f64;
-                    scratch.cdf.push(cumsum);
-                }
-            }
-        }
-        SocialMode::Return => {
-            let mut cumsum = 0.0_f64;
-            for &loc in agent_locs {
-                let w = contact_counts[loc] as f64;
-                if w > 0.0 {
-                    scratch.candidates.push(loc);
-                    cumsum += w;
-                    scratch.cdf.push(cumsum);
-                }
-            }
-        }
-    }
-
-    if scratch.candidates.is_empty() || scratch.cdf.last().copied().unwrap_or(0.0) <= 0.0 {
-        return None;
-    }
-
-    let total = scratch.cdf[scratch.cdf.len() - 1];
-    let threshold = rng.gen_range(0.0_f64..1.0) * total;
-    let idx = scratch
-        .cdf
-        .partition_point(|&v| v <= threshold)
-        .min(scratch.candidates.len() - 1);
-    Some(scratch.candidates[idx])
-}
-
-// ---------------------------------------------------------------------------
-// Choose location for STS-EPR (parallel version with local edge data)
-// ---------------------------------------------------------------------------
-
-#[allow(clippy::too_many_arguments)]
+/// The agent's next place for the current diary entry: home for abstract location 0, otherwise
+/// GeoSim's explore/return/social choice.
 fn sts_epr_choose_location_local(
     agent: usize,
     agents: &[GeoSimAgentState],
@@ -304,129 +158,47 @@ fn sts_epr_choose_location_local(
         return agents[agent].home_location;
     }
 
-    let s = agents[agent].s.max(1.0);
-    let p_explore = rho * s.powf(-gamma);
-
-    let explore = rng.gen_range(0.0_f64..1.0) < p_explore;
-    let social = rng.gen_range(0.0_f64..1.0) < alpha;
-
-    let location = if explore {
-        if social {
-            make_social_action_local(
+    let actions = draw_action_order(rng, agents[agent].s, rho, gamma, alpha);
+    let mut run = |action: Action| match action {
+        Action::SocialExploration | Action::SocialReturn => {
+            let mode = match action {
+                Action::SocialExploration => SocialMode::Exploration,
+                _ => SocialMode::Return,
+            };
+            make_social_action(
                 agent,
                 agents,
                 neighbor_indices,
                 edge_sim,
                 edge_upd,
-                SocialMode::Exploration,
+                mode,
                 rng,
                 current_ts,
                 dt_update_s,
                 scratch,
             )
-            .or_else(|| {
-                sts_epr_exploration(
-                    agent,
-                    agents,
-                    distances,
-                    od_rows,
-                    relevances,
-                    n_locations,
-                    rng,
-                    scratch,
-                )
-            })
-            .or_else(|| make_individual_return(agent, agents, rng, scratch))
-        } else {
-            sts_epr_exploration(
-                agent,
-                agents,
-                distances,
-                od_rows,
-                relevances,
-                n_locations,
-                rng,
-                scratch,
-            )
-            .or_else(|| {
-                make_social_action_local(
-                    agent,
-                    agents,
-                    neighbor_indices,
-                    edge_sim,
-                    edge_upd,
-                    SocialMode::Exploration,
-                    rng,
-                    current_ts,
-                    dt_update_s,
-                    scratch,
-                )
-            })
-            .or_else(|| make_individual_return(agent, agents, rng, scratch))
         }
-    } else if social {
-        make_social_action_local(
+        Action::IndividualExploration => sts_epr_exploration(
             agent,
             agents,
-            neighbor_indices,
-            edge_sim,
-            edge_upd,
-            SocialMode::Return,
+            distances,
+            od_rows,
+            relevances,
+            n_locations,
             rng,
-            current_ts,
-            dt_update_s,
             scratch,
-        )
-        .or_else(|| make_individual_return(agent, agents, rng, scratch))
-        .or_else(|| {
-            sts_epr_exploration(
-                agent,
-                agents,
-                distances,
-                od_rows,
-                relevances,
-                n_locations,
-                rng,
-                scratch,
-            )
-        })
-    } else {
-        make_individual_return(agent, agents, rng, scratch)
-            .or_else(|| {
-                make_social_action_local(
-                    agent,
-                    agents,
-                    neighbor_indices,
-                    edge_sim,
-                    edge_upd,
-                    SocialMode::Return,
-                    rng,
-                    current_ts,
-                    dt_update_s,
-                    scratch,
-                )
-            })
-            .or_else(|| {
-                sts_epr_exploration(
-                    agent,
-                    agents,
-                    distances,
-                    od_rows,
-                    relevances,
-                    n_locations,
-                    rng,
-                    scratch,
-                )
-            })
+        ),
+        Action::IndividualReturn => make_individual_return(agent, agents, rng, scratch),
     };
+    // Spelled out on purpose: `find_map` over `actions` measured slower.
+    let location = run(actions[0])
+        .or_else(|| run(actions[1]))
+        .or_else(|| run(actions[2]));
 
     location.unwrap_or(agents[agent].current_location)
 }
 
-// ---------------------------------------------------------------------------
-// Starting location helpers
-// ---------------------------------------------------------------------------
-
+/// A starting place: uniform, or weighted by relevance if `mode_relevance`.
 fn pick_starting_loc(relevances: &[f64], rng: &mut impl Rng, mode_relevance: bool) -> usize {
     let n = relevances.len();
     if !mode_relevance {
@@ -447,11 +219,17 @@ fn pick_starting_loc(relevances: &[f64], rng: &mut impl Rng, mode_relevance: boo
     n - 1
 }
 
-// ---------------------------------------------------------------------------
-// Main STS-EPR simulation — parallel tumbling-window loop
-// ---------------------------------------------------------------------------
-
-#[allow(clippy::too_many_arguments)]
+/// Simulates `n_agents` STS-EPR agents.
+///
+/// - `distances`: dense `n * n` matrix, or empty to use a cached power-law gravity model.
+/// - `neighbor_starts` / `neighbors`: the friendship graph in CSR form.
+/// - `diary_*`: each agent's diary, as in the DITRAS model.
+/// - `rho`, `gamma`, `alpha`, `indipendency_window_s`, `dt_update_mob_sim_s`: as in GeoSim.
+///   `indipendency_window_s` must be positive, or the simulation does not end.
+///
+/// For each window:
+/// 1. agents handle their diary entries in parallel, reading a frozen public state;
+/// 2. their moves are applied and written out in `(time, agent)` order.
 pub fn simulate_sts_epr_impl(
     lats: &[f64],
     lngs: &[f64],
@@ -479,6 +257,7 @@ pub fn simulate_sts_epr_impl(
     if n_locations < 3 {
         return Err("need at least 3 locations".to_string());
     }
+    validate_starting_locs(starting_locs, n_locations)?;
     if !distances.is_empty() && distances.len() != n_locations * n_locations {
         return Err(format!(
             "distances must be empty or have length n_locations*n_locations={}, got {}",
@@ -509,16 +288,13 @@ pub fn simulate_sts_epr_impl(
         None
     };
 
-    // Shared frozen public state (mutated only in the sequential commit phase).
+    // Public state: only the commit step below changes it.
     let mut agents: Vec<GeoSimAgentState> = (0..n_agents)
         .map(|_| GeoSimAgentState::new(n_locations, start_ts))
         .collect();
 
-    // Build per-agent private state, including a local copy of edge arrays so
-    // each agent can mutate its own edge similarity values without touching shared
-    // memory.  This is the key data-structure move that enables safe parallelism:
-    // disjoint ownership instead of a shared CSR with split_at_mut.
-    let init_ts_edges = vec![start_ts; neighbors.len()];
+    // Private state. Each agent copies its edges so it can update similarities without
+    // sharing memory.
     let mut par_data: Vec<AgentParData> = (0..n_agents)
         .map(|i| {
             let edge_start = neighbor_starts[i];
@@ -542,30 +318,20 @@ pub fn simulate_sts_epr_impl(
                 moves: Vec::with_capacity(32),
                 neighbor_indices: neighbors[edge_start..edge_end].to_vec(),
                 edge_sim: vec![0.0_f64; edge_end - edge_start],
-                edge_upd: init_ts_edges[edge_start..edge_end].to_vec(),
+                edge_upd: vec![start_ts; edge_end - edge_start],
             }
         })
         .collect();
 
-    // Set starting locations using the same per-agent RNG that will be used for
-    // simulation, so the RNG sequence matches the original event-loop implementation.
+    // Starting places are drawn from each agent's simulation RNG.
     for (i, agent) in agents.iter_mut().enumerate() {
-        let loc = if let Some(sl) = starting_locs {
-            if i < sl.len() {
-                sl[i].min(n_locations - 1)
-            } else {
-                pick_starting_loc(
-                    relevances,
-                    &mut par_data[i].rng,
-                    starting_locs_mode_relevance,
-                )
-            }
-        } else {
-            pick_starting_loc(
+        let loc = match starting_locs {
+            Some(sl) if i < sl.len() => sl[i],
+            _ => pick_starting_loc(
                 relevances,
                 &mut par_data[i].rng,
                 starting_locs_mode_relevance,
-            )
+            ),
         };
         agent.current_location = loc;
         agent.home_location = loc;
@@ -584,14 +350,14 @@ pub fn simulate_sts_epr_impl(
         out_lngs_vec.push(lngs[agent.current_location]);
     }
 
-    // Commit buffer: (timestamp, agent_id, location) — reused across windows.
+    // (timestamp, agent, location), reused across windows.
     let mut commit_buf: Vec<(i64, usize, usize)> = Vec::new();
 
     let mut window_start = start_ts;
     while window_start < end_ts {
         let window_end = (window_start + indipendency_window_s).min(end_ts);
 
-        // --- PARALLEL: each agent simulates its diary entries for this window ---
+        // 1. Parallel: each agent simulates its diary entries in this window.
         par_data.par_iter_mut().enumerate().for_each(|(a, data)| {
             while let Some(ts) = data.diary.current_ts(diary_timestamps) {
                 if ts >= window_end {
@@ -624,7 +390,7 @@ pub fn simulate_sts_epr_impl(
             }
         });
 
-        // --- SEQUENTIAL commit: sort + apply to public state + write output ---
+        // 2. Sequential: apply the moves and write the output.
         commit_buf.clear();
         for (a, data) in par_data.iter_mut().enumerate() {
             for &(loc, ts) in &data.moves {

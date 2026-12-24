@@ -1,60 +1,37 @@
-//! Hampel filter outlier detection over the per-user consecutive-point
-//! speed (km/h) series.
-//!
-//! Ported to match the `hampel` PyPI package's Cython kernel
-//! (`hampel.extension.hampel`), which is the exact implementation PTRAIL's
-//! `Filters.hampel_outlier_detection` delegates to (via `from hampel import
-//! hampel`) — matching it precisely keeps the cache-based PTRAIL parity test
-//! meaningful rather than approximate.
+//! Hampel filter on the speed series, matching the `hampel` PyPI package as PTRAIL uses it.
 
-use crate::utils::haversine::haversine_km;
+use crate::utils::haversine::{haversine_km, speed_kmh};
+use crate::utils::timestamp::Timestamp;
 
-/// Compute the per-user consecutive-point speed (km/h) series: `speeds[0]`
-/// is `0.0` (no previous point to measure a speed from) and `speeds[i]` for
-/// `i >= 1` is the haversine distance between points `i - 1` and `i` divided
-/// by their time delta in hours. Non-positive time deltas (duplicate or
-/// out-of-order timestamps) are treated as `0.0` speed rather than
-/// propagating `inf`/`NaN` into the rolling window statistics below.
-fn consecutive_point_speeds_kmh(lats: &[f64], lngs: &[f64], times: &[f64]) -> Vec<f64> {
+/// Scales the median absolute deviation to a standard deviation, for normal data.
+const MAD_TO_STD: f64 = 1.4826;
+
+/// Speed in km/h at which each point was reached; 0 for the first point and when no time passed.
+fn consecutive_point_speeds_kmh<T: Timestamp>(lats: &[f64], lngs: &[f64], times: &[T]) -> Vec<f64> {
     let n = lats.len();
     let mut speeds = vec![0.0f64; n];
     for i in 1..n {
-        let dt = times[i] - times[i - 1];
-        if dt > 0.0 {
-            let dist = haversine_km(lats[i - 1], lngs[i - 1], lats[i], lngs[i]);
-            speeds[i] = dist / dt * 3600.0;
-        }
+        let dt = times[i].to_seconds() - times[i - 1].to_seconds();
+        let dist = haversine_km(lats[i - 1], lngs[i - 1], lats[i], lngs[i]);
+        speeds[i] = speed_kmh(dist, dt);
     }
     speeds
 }
 
-/// Return the median of `window`, sorting it in place.
-///
-/// Every window this module builds has an odd length
-/// (`2 * half_window + 1`), so the median is always the sorted middle
-/// element — no even-length two-element averaging is needed.
+/// The middle value of an odd-length window, which this sorts.
 fn window_median(window: &mut [f64]) -> f64 {
     window.sort_by(|a, b| a.total_cmp(b));
     window[window.len() / 2]
 }
 
-/// Hampel filter keep-mask for one user's point sequence.
+/// Drops a point whose speed is more than `n_sigma` standard deviations (estimated from the MAD)
+/// from the median speed of the window of `window_size` points centred on it.
 ///
-/// Uses a centered rolling window of `window_size` points
-/// (`half_window = window_size / 2`, integer division); a point at index `i`
-/// is flagged as an outlier when `|speed[i] - median(window)| > n_sigma *
-/// 1.4826 * MAD(window)`, where `window` is the `2 * half_window + 1`
-/// speeds centered on `i`.
-///
-/// Points within `half_window` of either end of the sequence — including
-/// index 0, which has no defined incoming speed — are never evaluated and
-/// are always kept, exactly matching the reference kernel's
-/// `range(half_window, n - half_window)` loop bounds (no partial/clipped
-/// windows at the boundary).
-pub fn hampel_keep_mask(
+/// Points too close to either end for a full window are kept.
+pub fn hampel_keep_mask<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     window_size: usize,
     n_sigma: f64,
 ) -> Vec<bool> {
@@ -78,7 +55,7 @@ pub fn hampel_keep_mask(
             *w = (*w - median).abs();
         }
         let mad = window_median(&mut window);
-        let threshold = n_sigma * 1.4826 * mad;
+        let threshold = n_sigma * MAD_TO_STD * mad;
         if (speeds[i] - median).abs() > threshold {
             keep[i] = false;
         }

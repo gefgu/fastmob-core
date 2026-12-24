@@ -26,6 +26,8 @@
 //! See the crate README for supported feature flags, input conventions, and
 //! third-party attribution notices.
 
+mod constants;
+
 pub mod hierarchy;
 pub mod integration;
 pub mod measures;
@@ -36,3 +38,6 @@ pub mod privacy;
 pub mod social;
 pub mod trajectory;
 pub mod utils;
+
+#[cfg(test)]
+mod valid_rows_tests;

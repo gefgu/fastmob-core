@@ -1,8 +1,11 @@
+//! Friendship graphs for the social models, in CSR form: node `i`'s neighbours are
+//! `neighbors[neighbor_starts[i]..neighbor_starts[i + 1]]`.
+
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
-/// Build a CSR adjacency list from an undirected edge list.
-/// Edges are symmetrised; self-loops are ignored.
+/// CSR adjacency `(neighbor_starts, neighbors)` of an undirected edge list. Self-loops,
+/// duplicates and out-of-range nodes are ignored; neighbours are sorted.
 pub fn edges_to_csr(srcs: &[usize], dsts: &[usize], n_nodes: usize) -> (Vec<usize>, Vec<usize>) {
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
     for (&s, &d) in srcs.iter().zip(dsts.iter()) {
@@ -11,24 +14,15 @@ pub fn edges_to_csr(srcs: &[usize], dsts: &[usize], n_nodes: usize) -> (Vec<usiz
             adj[d].push(s);
         }
     }
-    // deduplicate
     for row in &mut adj {
         row.sort_unstable();
         row.dedup();
     }
-    let mut neighbor_starts = Vec::with_capacity(n_nodes + 1);
-    let mut neighbors = Vec::new();
-    neighbor_starts.push(0usize);
-    for row in &adj {
-        neighbors.extend_from_slice(row);
-        neighbor_starts.push(neighbors.len());
-    }
-    (neighbor_starts, neighbors)
+    to_csr(&adj)
 }
 
-/// Random Geometric Graph: place `n_nodes` points uniformly in `\[0, 1\]²`
-/// and connect pairs within Euclidean distance `radius`.
-/// Returns CSR adjacency (simple, undirected, no self-loops).
+/// Random geometric graph: `n_nodes` points uniform in the unit square, joined when within
+/// Euclidean distance `radius`. Returns CSR adjacency. Takes O(n²) time.
 pub fn random_geometric_graph(n_nodes: usize, radius: f64, seed: u64) -> (Vec<usize>, Vec<usize>) {
     if n_nodes == 0 {
         return (vec![0usize], Vec::new());
@@ -50,10 +44,15 @@ pub fn random_geometric_graph(n_nodes: usize, radius: f64, seed: u64) -> (Vec<us
         }
     }
 
-    let mut neighbor_starts = Vec::with_capacity(n_nodes + 1);
+    to_csr(&adj)
+}
+
+/// Flattens adjacency lists into CSR form.
+fn to_csr(adj: &[Vec<usize>]) -> (Vec<usize>, Vec<usize>) {
+    let mut neighbor_starts = Vec::with_capacity(adj.len() + 1);
     let mut neighbors = Vec::new();
     neighbor_starts.push(0usize);
-    for row in &adj {
+    for row in adj {
         neighbors.extend_from_slice(row);
         neighbor_starts.push(neighbors.len());
     }

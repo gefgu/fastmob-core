@@ -1,18 +1,7 @@
-//! Named trajectory simplification algorithms.
+//! Trajectory simplification: keep fewer points while staying close to the original path.
 //!
-//! `fastmob.preprocessing.simplify` exposes one `method=` string that
-//! resolves, on the Python side, to a [`SimplifyMethod`] variant carried by
-//! [`SimplifyConfig`]. Each per-user algorithm returns the 0-based local
-//! indices it keeps; [`simplify_trajectory_impl`] /
-//! [`simplify_trajectory_indexed_impl`] convert those per-user index lists
-//! into a single boolean keep-mask aligned with the input rows, matching
-//! `filter_traj`'s keep-mask output convention.
-//!
-//! Agarwal simplification is intentionally out of scope: it needs a
-//! parametric feasibility-region search materially more
-//! complex than the Wedge/corridor primitive built here for Chan-Chin and
-//! Imai-Iri, with low value-add over Chan-Chin's tighter approximation
-//! bound alone.
+//! Each algorithm returns the positions it keeps within one user's points; the entry points turn
+//! those into one keep flag per input row. The first and last point are always kept.
 
 pub mod chan_chin;
 pub mod corridor;
@@ -21,13 +10,12 @@ pub mod douglas_peucker;
 pub mod imai_iri;
 pub mod top_down_time_ratio;
 
+use crate::utils::timestamp::Timestamp;
 use std::str::FromStr;
 
-use rayon::prelude::*;
+use super::keep_mask::{keep_mask_for_indexed, keep_mask_for_ranges};
 
-use crate::utils::helpers::{debug_assert_disjoint_ranges, debug_assert_unique_indices};
-
-/// The seven shipped named simplification algorithms.
+/// The simplification algorithm; see the module of each for details.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimplifyMethod {
     DouglasPeucker,
@@ -56,21 +44,16 @@ impl FromStr for SimplifyMethod {
     }
 }
 
-/// Parameters for every shipped simplification method. Only the field(s)
-/// relevant to `method` are used per call, mirroring `FilterConfig`'s flat
-/// carry-every-parameter shape.
+/// The method and its parameters. Only those the method uses matter.
 #[derive(Clone, Copy)]
 pub struct SimplifyConfig {
     pub method: SimplifyMethod,
-    /// Perpendicular/spatiotemporal distance tolerance in km, used by
-    /// `DouglasPeucker`, `TopDownTimeRatio`, `MaxDistance`, `ChanChin`, and
-    /// `ImaiIri`.
+    /// Distance tolerance, used by `DouglasPeucker`, `TopDownTimeRatio`, `MaxDistance`,
+    /// `ChanChin` and `ImaiIri`.
     pub epsilon_km: f64,
-    /// Minimum distance between consecutive kept points in km, used by
-    /// `MinDistance`.
+    /// Smallest distance between kept points, used by `MinDistance`.
     pub min_distance_km: f64,
-    /// Minimum time delta between consecutive kept points in seconds, used
-    /// by `MinTimeDelta`.
+    /// Smallest time between kept points, used by `MinTimeDelta`.
     pub min_time_delta_s: f64,
 }
 
@@ -90,16 +73,11 @@ impl SimplifyConfig {
     }
 }
 
-/// Run the configured algorithm over a single user's slice and return a
-/// keep-mask the same length as the slice.
-///
-/// Trajectories with 2 or fewer points always keep every point: every
-/// shipped algorithm keeps both endpoints unconditionally, so there is
-/// nothing to simplify.
-fn simplify_user_slice(
+/// Keep flags of one user's points.
+fn simplify_user_slice<T: Timestamp>(
     lats: &[f64],
     lngs: &[f64],
-    times: &[f64],
+    times: &[T],
     config: &SimplifyConfig,
 ) -> Vec<bool> {
     let n = lats.len();
@@ -134,124 +112,159 @@ fn simplify_user_slice(
     keep
 }
 
-fn is_valid_simplify_row(
-    lats: &[f64],
-    lngs: &[f64],
-    times: &[f64],
-    valid_rows: Option<&[bool]>,
-    idx: usize,
-) -> bool {
-    valid_rows.is_none_or(|valid| valid[idx])
-        && lats[idx].is_finite()
-        && lngs[idx].is_finite()
-        && times[idx].is_finite()
-}
-
-/// Batched, presorted-contiguous-ranges entry point (one call covers every
-/// user). Returns a boolean keep-mask the same length as `latitudes`.
-pub fn simplify_trajectory_impl(
+/// Keep flag of every row, for users given as `(start, end)` row ranges.
+///
+/// # Panics
+///
+/// If two ranges overlap, or a range is reversed or lies outside the rows.
+pub fn simplify_trajectory_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     ranges: &[(usize, usize)],
     config: &SimplifyConfig,
 ) -> Vec<bool> {
-    let n = latitudes.len();
-    debug_assert_disjoint_ranges(n, ranges);
-    let mut mask = vec![true; n];
-
-    let mask_addr = mask.as_mut_ptr() as usize;
-    ranges.par_iter().for_each(|&(start, end)| {
-        let user_len = end - start;
-        // SAFETY: `ranges` are the per-user row ranges, which do not overlap and lie within `n`
-        // (see `debug_assert_disjoint_ranges`), so each thread gets a distinct sub-slice.
-        let user_mask = unsafe {
-            std::slice::from_raw_parts_mut((mask_addr as *mut bool).add(start), user_len)
-        };
-        user_mask.copy_from_slice(&simplify_user_slice(
-            &latitudes[start..end],
-            &longitudes[start..end],
-            &timestamps_s[start..end],
-            config,
-        ));
-    });
-
-    mask
+    keep_mask_for_ranges(
+        latitudes,
+        longitudes,
+        timestamps,
+        ranges,
+        |lats, lngs, times, keep| {
+            keep.copy_from_slice(&simplify_user_slice(lats, lngs, times, config))
+        },
+    )
 }
 
-/// Batched, indexed entry point (one call covers every user, rows addressed
-/// through `sorted_indices`/`ends` rather than contiguous ranges). Handles
-/// nulls natively: rows failing `is_valid_simplify_row` are marked `false`
-/// in the output mask and excluded from the per-user algorithm input.
-pub fn simplify_trajectory_indexed_impl(
+/// [`simplify_trajectory_impl`] for indexed input. Null and non-finite rows are dropped.
+///
+/// `sorted_indices` should list each row at most once. A row listed for two users gets the flag
+/// of whichever thread writes last, so its value is unspecified; debug builds panic instead.
+///
+/// # Panics
+///
+/// If an index is not a row of `latitudes`, or `valid_rows` does not have one entry per row.
+pub fn simplify_trajectory_indexed_impl<T: Timestamp>(
     latitudes: &[f64],
     longitudes: &[f64],
-    timestamps_s: &[f64],
+    timestamps: &[T],
     sorted_indices: &[usize],
     ends: &[usize],
     valid_rows: Option<&[bool]>,
     config: &SimplifyConfig,
 ) -> Vec<bool> {
-    let n = latitudes.len();
-    debug_assert_unique_indices(n, sorted_indices);
-    debug_assert_eq!(longitudes.len(), n);
-    debug_assert_eq!(timestamps_s.len(), n);
-    debug_assert!(valid_rows.is_none_or(|valid| valid.len() == n));
-
-    let mut global_mask = vec![true; n];
-
-    let mask_addr = global_mask.as_mut_ptr() as usize;
-    (0..ends.len()).into_par_iter().for_each_init(
-        || {
-            (
-                Vec::<usize>::new(),
-                Vec::<f64>::new(),
-                Vec::<f64>::new(),
-                Vec::<f64>::new(),
-            )
+    keep_mask_for_indexed(
+        latitudes,
+        longitudes,
+        timestamps,
+        sorted_indices,
+        ends,
+        valid_rows,
+        |lats, lngs, times, keep| {
+            keep.copy_from_slice(&simplify_user_slice(lats, lngs, times, config))
         },
-        |(valid_indices_buf, lat_buf, lng_buf, time_buf), i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
-            if start >= end {
-                return;
-            }
+    )
+}
 
-            let user_indices = &sorted_indices[start..end];
-            valid_indices_buf.clear();
-            lat_buf.clear();
-            lng_buf.clear();
-            time_buf.clear();
-            let mask_ptr = mask_addr as *mut bool;
+#[cfg(test)]
+mod tests {
+    use rand::{Rng, SeedableRng};
+    use rand_xoshiro::Xoshiro256PlusPlus;
 
-            for &idx in user_indices {
-                if is_valid_simplify_row(latitudes, longitudes, timestamps_s, valid_rows, idx) {
-                    valid_indices_buf.push(idx);
-                    lat_buf.push(latitudes[idx]);
-                    lng_buf.push(longitudes[idx]);
-                    time_buf.push(timestamps_s[idx]);
-                } else {
-                    // SAFETY: the row index comes from `sorted_indices`, which lists each row once (see
-                    // `debug_assert_unique_indices`) and was bounds-checked when the row was read, so no two threads
-                    // write to the same slot.
-                    unsafe {
-                        *mask_ptr.add(idx) = false;
+    use super::*;
+    use crate::utils::haversine::{
+        local_planar_km_params, point_to_segment_distance_km, project_local_planar_km,
+    };
+
+    /// `(lats, lngs)` of points given in the local plane: the inverse of the projection.
+    fn unproject(points: &[(f64, f64)], cos_mean_lat: f64) -> (Vec<f64>, Vec<f64>) {
+        // The radius the projection uses.
+        let radius_km = 6371.0088;
+        points
+            .iter()
+            .map(|&(x, y)| {
+                let lat = (y / radius_km).to_degrees();
+                (lat, (x / (radius_km * cos_mean_lat)).to_degrees())
+            })
+            .unzip()
+    }
+
+    /// A random trajectory given in km around a point near Paris.
+    fn random_trajectory(rng: &mut Xoshiro256PlusPlus) -> (Vec<f64>, Vec<f64>) {
+        let n = rng.gen_range(3..150);
+        let shape = rng.gen_range(0..4);
+        let origin = project_local_planar_km(&[48.85], &[2.35])[0];
+        let mut at = (0.0, 0.0);
+        let points: Vec<(f64, f64)> = (0..n)
+            .map(|i| {
+                let mut jitter =
+                    |scale: f64| (rng.gen_range(-scale..scale), rng.gen_range(-scale..scale));
+                let (x, y) = match shape {
+                    // Random walk.
+                    0 => {
+                        let step = jitter(1.0);
+                        at = (at.0 + step.0, at.1 + step.1);
+                        at
                     }
-                }
-            }
+                    // Back and forth along a line.
+                    1 => {
+                        let noise = jitter(0.05);
+                        (rng.gen_range(-2.0..2.0) + noise.0, noise.1)
+                    }
+                    // Two places visited in turn, with exact repeats.
+                    2 => [(0.0, 0.0), (1.0, 0.0), (1.02, 0.01), (0.7, 0.0)][rng.gen_range(0..4)],
+                    // A gentle arc.
+                    _ => {
+                        let angle = i as f64 * 0.03;
+                        let noise = jitter(0.02);
+                        (5.0 * angle.cos() + noise.0, 5.0 * angle.sin() + noise.1)
+                    }
+                };
+                (origin.0 + x, origin.1 + y)
+            })
+            .collect();
+        let (_, cos_mean_lat) = local_planar_km_params(&[48.85]);
+        unproject(&points, cos_mean_lat)
+    }
 
-            let keep = simplify_user_slice(lat_buf, lng_buf, time_buf, config);
-            for (local_idx, &keep_value) in keep.iter().enumerate() {
-                let absolute_original_idx = valid_indices_buf[local_idx];
-                // SAFETY: the row index comes from `sorted_indices`, which lists each row once (see
-                // `debug_assert_unique_indices`) and was bounds-checked when the row was read, so no two threads
-                // write to the same slot.
-                unsafe {
-                    *mask_ptr.add(absolute_original_idx) = keep_value;
-                }
-            }
-        },
-    );
+    /// The largest distance from a dropped point to the output segment that replaces it.
+    fn max_error_km(lats: &[f64], lngs: &[f64], keep: &[bool]) -> f64 {
+        let coords = project_local_planar_km(lats, lngs);
+        let kept: Vec<usize> = (0..keep.len()).filter(|&i| keep[i]).collect();
+        kept.windows(2)
+            .flat_map(|ends| {
+                let (a, b) = (coords[ends[0]], coords[ends[1]]);
+                coords[ends[0] + 1..ends[1]]
+                    .iter()
+                    .map(move |&p| point_to_segment_distance_km(p, a, b))
+            })
+            .fold(0.0, f64::max)
+    }
 
-    global_mask
+    #[test]
+    fn dropped_points_stay_within_the_tolerance_of_the_output_segment() {
+        for method in [
+            SimplifyMethod::ChanChin,
+            SimplifyMethod::ImaiIri,
+            SimplifyMethod::DouglasPeucker,
+        ] {
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(1);
+            let mut dropped = 0;
+            for trial in 0..3000 {
+                let (lats, lngs) = random_trajectory(&mut rng);
+                let epsilon_km = [0.01, 0.1, 0.5, 1.5][trial % 4];
+                let times: Vec<f64> = (0..lats.len()).map(|i| i as f64).collect();
+                let config = SimplifyConfig::new(method, epsilon_km, 0.0, 0.0);
+                let keep =
+                    simplify_trajectory_impl(&lats, &lngs, &times, &[(0, lats.len())], &config);
+                assert!(keep[0] && keep[keep.len() - 1], "{method:?} trial {trial}");
+                let error = max_error_km(&lats, &lngs, &keep);
+                assert!(
+                    error <= epsilon_km + 1e-9,
+                    "{method:?} trial {trial}: a point is {error} km away, tolerance {epsilon_km}"
+                );
+                dropped += keep.iter().filter(|&&k| !k).count();
+            }
+            assert!(dropped > 3000, "{method:?} dropped only {dropped} points");
+        }
+    }
 }

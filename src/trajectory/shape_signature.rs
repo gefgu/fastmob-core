@@ -1,20 +1,17 @@
-//! Rotation/translation-invariant distance-geometry trajectory-shape
-//! signature, ported from tracktable's `distance_geometry_by_distance`.
+//! Distance-geometry shape signature, ported from tracktable's
+//! `distance_geometry_by_distance`.
 //!
-//! For each level `d` in `1..=depth`, the trajectory is resampled at `d+1`
-//! points equally spaced by cumulative arc length (linear interpolation
-//! between the two bracketing raw points), and the `d` chord lengths
-//! between consecutive resampled points are recorded, each normalized by
-//! the trajectory's total arc length. Concatenating levels `1..=depth`
-//! gives a signature of length `depth*(depth+1)/2`, with every value in
-//! `[0, 1]` -- rotation/translation-invariant (and, since values are
-//! length ratios, scale-invariant with respect to absolute trajectory
-//! duration/sampling, only shape matters).
+//! For each level `d` in `1..=depth`, the trajectory is resampled at `d + 1` points evenly
+//! spaced along its length, and the `d` straight-line distances between neighbouring samples
+//! are divided by the total length. The levels are concatenated, giving
+//! `depth * (depth + 1) / 2` values in `[0, 1]` that describe the shape regardless of where it
+//! is, how it is rotated, how big it is or how fast it was travelled.
 
 use rayon::prelude::*;
 
 use crate::utils::haversine::haversine_km;
 
+/// Distance travelled along the trajectory up to each point.
 fn cumulative_arc_length_km(lats: &[f64], lngs: &[f64]) -> Vec<f64> {
     let n = lats.len();
     let mut cum = vec![0.0; n];
@@ -24,10 +21,8 @@ fn cumulative_arc_length_km(lats: &[f64], lngs: &[f64]) -> Vec<f64> {
     cum
 }
 
-/// Resample a trajectory at `n_points` equally-spaced fractions of its
-/// total cumulative arc length (0, 1/(n_points-1), ..., 1). Requires
-/// `n_points >= 2`; degenerates to repeating the first point when the
-/// trajectory has zero total arc length (e.g. every point coincides).
+/// `n_points` (at least 2) positions evenly spaced along the trajectory's length, linearly
+/// interpolated. A trajectory of zero length repeats its first point.
 fn resample_by_arc_length(
     lats: &[f64],
     lngs: &[f64],
@@ -63,9 +58,9 @@ fn resample_by_arc_length(
         .collect()
 }
 
-/// Compute the distance-geometry shape signature (length
-/// `depth*(depth+1)/2`) for one trajectory's raw `(lats, lngs)` point
-/// sequence, in chronological order.
+/// Shape signature of one trajectory given in time order (see the module docs).
+///
+/// Needs at least 2 points and `depth >= 1`.
 pub fn distance_geometry_signature(
     lats: &[f64],
     lngs: &[f64],
@@ -99,17 +94,14 @@ pub fn distance_geometry_signature(
     Ok(signature)
 }
 
-/// Batched, rayon-parallel signature computation over a list of
-/// independent trajectories (each an owned `(lats, lngs)` pair -- there is
-/// no shared grouped dataframe here, unlike most other kernels, since each
-/// input element is already exactly one whole trajectory).
-pub fn batch_distance_geometry_signatures(
-    trajectories: &[(Vec<f64>, Vec<f64>)],
+/// [`distance_geometry_signature`] for many `(lats, lngs)` trajectories in parallel.
+pub fn batch_distance_geometry_signatures<C: AsRef<[f64]> + Sync>(
+    trajectories: &[(C, C)],
     depth: usize,
 ) -> Result<Vec<Vec<f64>>, String> {
     trajectories
         .par_iter()
-        .map(|(lats, lngs)| distance_geometry_signature(lats, lngs, depth))
+        .map(|(lats, lngs)| distance_geometry_signature(lats.as_ref(), lngs.as_ref(), depth))
         .collect()
 }
 
@@ -144,12 +136,8 @@ mod tests {
         let lngs_a = vec![0.0, 0.1, 0.0, -0.1];
         let sig_a = distance_geometry_signature(&lats_a, &lngs_a, 4).unwrap();
 
-        // Same shape, translated by a small fixed offset. A true sphere
-        // isn't flat, so Haversine-based chord ratios are only
-        // *approximately* translation-invariant (exact only in the flat-
-        // plane limit); a small offset keeps that distortion negligible,
-        // unlike a large latitude shift which visibly changes the km-per-
-        // degree-longitude scale.
+        // On a sphere the signature is only approximately translation invariant, so the offset is
+        // small.
         let lats_b: Vec<f64> = lats_a.iter().map(|v| v + 1.0).collect();
         let lngs_b: Vec<f64> = lngs_a.iter().map(|v| v + 2.0).collect();
         let sig_b = distance_geometry_signature(&lats_b, &lngs_b, 4).unwrap();

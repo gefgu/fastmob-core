@@ -1,3 +1,5 @@
+//! Human mobility generation models (EPR, DITRAS, GeoSim, STS-EPR, gravity, radiation).
+
 pub mod distance;
 pub mod ditras;
 pub mod epr;

@@ -1,32 +1,19 @@
-//! Sparse log-domain Sinkhorn over a [`CandidateGraph`], replicating
-//! `wass::sinkhorn_log`/`sinkhorn_log_with_convergence`'s exact weight
-//! normalization, log-mass handling, and dual-update math -- but summing
-//! each `f[i]`/`g[j]` update only over `i`'s/`j`'s graph-search candidates
-//! (`stvd_candidate_graph.rs`) instead of all `m`/`n` potential partners,
-//! and parallelized with rayon (the `wass` loops this replaces are
-//! single-threaded).
+//! Sinkhorn iterations in log space over a [`CandidateGraph`], in parallel.
 //!
-//! `stvd_emd_impl` always calls into this module now -- this is the sole
-//! production path, at every input size. The dense complete-bipartite,
-//! `wass`-backed path (`stvd_emd.rs::dense_reference_impl`) still exists,
-//! but only as a `#[cfg(test)]` differential-testing reference: `wass` is a
-//! `[dev-dependencies]`-only crate, not linked into release builds. This
-//! module is validated to agree with that reference within 1e-2 relative by
-//! the differential tests below.
+//! The arithmetic (weight normalisation, dual updates, convergence test) follows
+//! `wass::sinkhorn_log`, but sums only over each point's candidate edges. Tests compare the
+//! result with the dense `wass` solution, within 1e-2 relative.
 
 use rayon::prelude::*;
 
 use super::stvd_candidate_graph::{CandidateGraph, CandidateGraphConfig, build_candidate_graph};
 use super::stvd_emd::SinkhornConfig;
 
-/// Matches `wass::EPSILON` exactly, for weight-normalization parity.
+/// Same value as `wass::EPSILON`.
 const EPSILON: f32 = 1e-7;
 
-/// Log-domain-stable `logsumexp` over one point's candidate edges, reading
-/// the *other* side's current dual values. Identical structure to `wass`'s
-/// private `logsumexp_by` (max-subtract stabilization, `-inf`/NaN-safe
-/// early return when every term is `-inf`), just iterating a candidate
-/// slice instead of `0..len`.
+/// `ln(sum(exp((other_dual[k] - cost) / reg)))` over one point's edges, factoring out the largest
+/// term for stability; `-inf` if there are none.
 fn logsumexp_over_edges(other_dual: &[f32], edges: &[(u32, f32)], reg: f32) -> f32 {
     if edges.is_empty() {
         return f32::NEG_INFINITY;
@@ -39,7 +26,7 @@ fn logsumexp_over_edges(other_dual: &[f32], edges: &[(u32, f32)], reg: f32) -> f
         }
     }
     if !max_val.is_finite() {
-        // Every term is -inf (all reachable candidates are zero-mass) or NaN: propagate.
+        // All candidates have zero mass, or a value is NaN.
         return max_val;
     }
     let mut sum_exp = 0.0f32;
@@ -50,6 +37,7 @@ fn logsumexp_over_edges(other_dual: &[f32], edges: &[(u32, f32)], reg: f32) -> f
     max_val + sum_exp.ln()
 }
 
+/// Weights scaled to sum to 1, and their logarithms.
 fn normalize_weights(ws: &[f32]) -> (Vec<f32>, Vec<f32>) {
     let sum: f32 = ws.iter().sum();
     let normalized: Vec<f32> = ws.iter().map(|&w| w / (sum + EPSILON)).collect();
@@ -60,9 +48,7 @@ fn normalize_weights(ws: &[f32]) -> (Vec<f32>, Vec<f32>) {
     (normalized, log_mass)
 }
 
-/// One dual-update pass (used for both the `f` update, reading `g`, and the
-/// `g` update, reading `f` -- the two are structurally identical, only
-/// which CSR view and which log-mass vector differ).
+/// New dual values of one side from those of the other; used for both sides.
 fn update_duals(
     other_dual: &[f32],
     own_offsets: &[u32],
@@ -82,9 +68,7 @@ fn update_duals(
         .collect()
 }
 
-/// Max marginal-constraint error on one side (`Σ_candidates P - own_mass`),
-/// used only by the convergence-checking variant. Mirrors
-/// `sinkhorn_log_with_convergence`'s per-row/column error computation.
+/// Largest difference between a point's mass and the mass the current plan moves for it.
 fn max_marginal_error(
     own_dual: &[f32],
     other_dual: &[f32],
@@ -106,6 +90,7 @@ fn max_marginal_error(
         .reduce(|| 0.0f32, f32::max)
 }
 
+/// Transport cost of the current plan.
 fn compute_distance(graph: &CandidateGraph, f: &[f32], g: &[f32], reg: f32) -> f32 {
     let n = graph.offsets_a.len() - 1;
     (0..n)
@@ -124,8 +109,7 @@ fn compute_distance(graph: &CandidateGraph, f: &[f32], g: &[f32], reg: f32) -> f
         .sum()
 }
 
-/// Fixed-iteration sparse Sinkhorn, mirroring `wass::sinkhorn_log` (no
-/// convergence check, always runs exactly `max_iter` rounds).
+/// Runs exactly `max_iter` iterations and returns the transport cost.
 pub fn sparse_sinkhorn_log(
     graph: &CandidateGraph,
     ws_a: &[f32],
@@ -147,12 +131,8 @@ pub fn sparse_sinkhorn_log(
     compute_distance(graph, &f, &g, reg)
 }
 
-/// Sparse Sinkhorn with a marginal-error convergence check, mirroring
-/// `wass::sinkhorn_log_with_convergence` exactly: checks every 10
-/// iterations (and on the last), returns `Ok((distance, iterations))` once
-/// the max marginal error drops below `tol`, or the same
-/// `"Sinkhorn did not converge in {max_iter} iterations"` error `wass`
-/// would raise if it never does.
+/// Like [`sparse_sinkhorn_log`], but checks the error every 10 iterations and returns
+/// `(cost, iterations)` once it is below `tol`, or an error after `max_iter`.
 pub fn sparse_sinkhorn_log_with_convergence(
     graph: &CandidateGraph,
     ws_a: &[f32],
@@ -185,11 +165,8 @@ pub fn sparse_sinkhorn_log_with_convergence(
     ))
 }
 
-/// End-to-end sparse `stvd_emd`: builds the candidate graph, then solves
-/// over it. Same input shape as `stvd_emd::stvd_emd_impl` (minus the dense
-/// path's own validation, which callers -- currently only stage-4
-/// differential tests -- are expected to have already run) so the two are
-/// directly comparable.
+/// Builds the candidate graph and solves over it. The implementation behind
+/// [`stvd_emd_impl`](super::stvd_emd::stvd_emd_impl), but without its input validation.
 #[allow(clippy::too_many_arguments)]
 pub fn sparse_stvd_emd_impl(
     lats_a: &[f64],
@@ -245,8 +222,7 @@ mod tests {
     use super::*;
     use crate::measures::evaluation::stvd_emd::dense_reference_impl;
 
-    /// Deterministic xorshift PRNG -- same dependency-free pattern as
-    /// `../collective/stvd.rs`'s differential test.
+    /// Deterministic xorshift generator.
     struct XorShift(u64);
     impl XorShift {
         fn next(&mut self) -> u64 {
@@ -278,20 +254,10 @@ mod tests {
         (lats, lngs, ts, ws)
     }
 
-    /// The core "prove it's safe" gate: sparse must reproduce the dense
-    /// (`wass`-backed) reference within a small relative tolerance, across
-    /// many random small distributions (dense stays trivially cheap to
-    /// compute here, so it's usable as ground truth) and across several
-    /// `reg` values including the library's actual default (0.01).
+    /// Sparse must agree with dense on many small random inputs, for several `reg`.
     ///
-    /// Measured empirically before picking this tolerance: max relative
-    /// difference over 100 trials per reg was ~0 at reg=0.01 (consistent
-    /// with the near-degeneracy argument -- the dense computation is
-    /// already effectively nearest-neighbor at this reg), ~4e-6 at
-    /// reg=1/10, and ~6e-3 at reg=50 (larger reg genuinely spreads mass
-    /// over more candidates, so the bounded-radius search has more to
-    /// miss) -- 1e-2 gives headroom above the observed worst case without
-    /// being so loose it would miss a real regression.
+    /// Observed relative differences: about 0 at `reg` 0.01, 4e-6 at 1 and 10, and 6e-3 at 50,
+    /// where mass spreads over more candidates than the sparse graph keeps.
     #[test]
     fn matches_dense_reference_on_random_inputs_reg_sweep() {
         let mut rng = XorShift(0xC0FFEE_u64);
@@ -339,12 +305,8 @@ mod tests {
         }
     }
 
-    /// Exercises the bidirectional-search fix (module docs, and
-    /// `stvd_candidate_graph.rs`'s `every_point_has_at_least_one_candidate`
-    /// test) specifically: a dense cluster plus one deliberately distant
-    /// orphan on each side. A one-directional search could silently starve
-    /// the orphan's marginal constraint; this checks the full distance
-    /// still matches dense, not just that the orphan gets *some* candidate.
+    /// A far-away point on each side must still get its mass, so the whole distance must match
+    /// dense, not only the existence of candidates.
     #[test]
     fn matches_dense_reference_with_skewed_density() {
         let mut rng = XorShift(0xBADA55_u64);
@@ -460,9 +422,7 @@ mod tests {
 
     #[test]
     fn matches_dense_reference_for_isolated_single_point_distributions() {
-        // Paris vs. Tokyo: forces the candidate graph's brute-force
-        // nearest-cell fallback (stvd_candidate_graph.rs), not just ring
-        // search, since no ring search bridges antipodal-ish distances.
+        // Paris and Tokyo: too far for the ring search, so the nearest-cell fallback is used.
         let lats_a = [48.8566];
         let lngs_a = [2.3522];
         let ts_a = [480.0];
@@ -588,11 +548,7 @@ mod tests {
 
     #[test]
     fn nonconvergence_raises_matching_wass_error_format() {
-        // A single source/sink pair converges trivially in one iteration
-        // (there's only one possible transport plan), so this needs several
-        // points and a larger reg -- same reasoning as the dense-path
-        // equivalent in stvd_emd.rs's Python-level test suite: at the
-        // default reg=0.01 small problems already saturate in one round.
+        // Several points and a large `reg`, so that one iteration is not enough.
         let err = sparse_stvd_emd_impl(
             &[0.0, 0.0, 0.1],
             &[0.0, 0.002, 0.05],
@@ -615,13 +571,8 @@ mod tests {
         assert_eq!(err, "Sinkhorn did not converge in 1 iterations");
     }
 
-    /// Capstone scale validation: synthetic data shaped like a real
-    /// production-scale workload -- ~126,892-row / ~78,918-row
-    /// (location, 10-min-bin) distributions over only 1,808 distinct H3-8
-    /// locations, which OOM'd the dense path outright (n*m ~= 1e10 cells,
-    /// ~40GB+). Run on demand (`cargo test --release -- --ignored`), not in
-    /// the default suite -- this input size is too slow for the fast test
-    /// loop.
+    /// About 127k x 79k rows over 1808 locations: a dense cost matrix would need over 40 GB.
+    /// Slow, so run it with `cargo test --release -- --ignored`.
     #[test]
     #[ignore = "capstone scale validation, run with --release -- --ignored"]
     fn handles_real_world_gparis_scale_in_bounded_memory_and_time() {
@@ -673,8 +624,7 @@ mod tests {
         );
         let graph_elapsed = start.elapsed();
 
-        // Bounded memory, directly: edge count must stay near-linear in
-        // (n+m), nowhere near the n*m ~= 1e10 the dense path would need.
+        // Edges must grow with n + m, not n * m.
         assert!(
             graph.edge_count() < 50 * (n + m),
             "edge_count={} n+m={} -- candidate graph is not staying sparse",

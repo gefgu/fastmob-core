@@ -1,16 +1,24 @@
+//! DITRAS model: each agent follows a "diary" of abstract locations (0 = home, anything else =
+//! out) produced by the Markov diary generator, and picks the real place for every "out" slot
+//! with the EPR explore/return rules.
+
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rayon::prelude::*;
 use std::sync::Arc;
 
 use crate::models::od::{CachedGravityOdRows, validate_equal_lengths};
-use crate::models::shared::{cdf_choice, derive_agent_seed, weighted_choice_excluding};
+use crate::models::shared::{
+    cdf_choice, clear_visits, collect_row_candidates, derive_agent_seed, record_visit,
+    sample_allowed_from_row, validate_starting_locs, weighted_choice_excluding,
+};
 
+/// `(agent ids, latitudes, longitudes, timestamps in seconds)`, agent ids starting at 1.
 type DitrasResult = Result<(Vec<i64>, Vec<f64>, Vec<f64>, Vec<i64>), String>;
+/// One agent's own slice of the four output columns.
 type DitrasOutputChunks<'a> = (&'a mut [i64], &'a mut [f64], &'a mut [f64], &'a mut [i64]);
 
-const GRAVITY_REJECTION_ATTEMPTS: usize = 16;
-
+/// Buffers each worker thread reuses from agent to agent.
 struct DitrasThreadState {
     visited_locs: Vec<usize>,
     visit_counts: Vec<u32>,
@@ -31,23 +39,8 @@ impl DitrasThreadState {
     }
 }
 
-fn record_visits(visited: &mut Vec<usize>, counts: &mut [u32], total: &mut f64, loc: usize) {
-    if counts[loc] == 0 {
-        visited.push(loc);
-    }
-    counts[loc] += 1;
-    *total += 1.0;
-}
-
-fn clear_visits(visited: &mut Vec<usize>, counts: &mut [u32], total: &mut f64) {
-    for &l in visited.iter() {
-        counts[l] = 0;
-    }
-    visited.clear();
-    *total = 0.0;
-}
-
-/// Gravity-weighted choice from unvisited locations, excluding `home`.
+/// Picks an unvisited location other than `home` using the gravity probabilities in `row`
+/// (cumulative). `None` if there is none.
 fn explore_location(
     rng: &mut impl Rng,
     row: &[f64],
@@ -60,30 +53,11 @@ fn explore_location(
         return None;
     }
 
-    let total = row[row.len() - 1];
-    if total.is_finite() && total > 0.0 {
-        for _ in 0..GRAVITY_REJECTION_ATTEMPTS {
-            let loc = cdf_choice(rng, row);
-            if loc != home && visit_counts[loc] == 0 {
-                return Some(loc);
-            }
-        }
+    let allowed = |loc: usize| loc != home && visit_counts[loc] == 0;
+    if let Some(loc) = sample_allowed_from_row(rng, row, allowed) {
+        return Some(loc);
     }
-
-    candidates.clear();
-    cdf.clear();
-
-    let mut prev = 0.0_f64;
-    let mut cumsum = 0.0_f64;
-    for (j, &value) in row.iter().enumerate() {
-        let weight = value - prev;
-        prev = value;
-        if j != home && visit_counts[j] == 0 && weight.is_finite() && weight > 0.0 {
-            candidates.push(j);
-            cumsum += weight;
-            cdf.push(cumsum);
-        }
-    }
+    collect_row_candidates(row, allowed, candidates, cdf);
 
     if candidates.is_empty() {
         return None;
@@ -91,7 +65,7 @@ fn explore_location(
     Some(candidates[cdf_choice(rng, cdf)])
 }
 
-/// Visit-count-weighted choice from non-home visited locations.
+/// Returns to a visited location other than `home`, weighted by visit count.
 fn return_away(
     rng: &mut impl Rng,
     visited_locs: &[usize],
@@ -106,7 +80,7 @@ fn return_away(
     if loc == home { None } else { Some(loc) }
 }
 
-/// Uniform choice from any unvisited location — last resort before staying put.
+/// Any unvisited location, chosen uniformly: the last resort before staying put.
 fn any_unvisited(
     rng: &mut impl Rng,
     visit_counts: &[u32],
@@ -122,6 +96,7 @@ fn any_unvisited(
     }
 }
 
+/// Records an agent produces: the start plus every diary entry before `end_ts`.
 fn emitted_len_for_agent(
     diary_timestamps: &[i64],
     diary_start: usize,
@@ -133,6 +108,7 @@ fn emitted_len_for_agent(
         .count()
 }
 
+/// Cumulative start of each agent's records, plus the total.
 fn output_offsets(lengths: &[usize]) -> Vec<usize> {
     let mut offsets = Vec::with_capacity(lengths.len() + 1);
     offsets.push(0);
@@ -144,6 +120,7 @@ fn output_offsets(lengths: &[usize]) -> Vec<usize> {
     offsets
 }
 
+/// Splits the output columns into one disjoint slice per agent, so threads can fill them.
 fn split_output_chunks<'a>(
     lengths: &[usize],
     mut out_agents: &'a mut [i64],
@@ -166,7 +143,10 @@ fn split_output_chunks<'a>(
     chunks
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Simulates one agent over its diary, writing into its own output slices.
+///
+/// At each "out" slot the agent explores or returns (as in EPR); whichever it chose, if that
+/// has no candidate it tries the other, then any unvisited place, then stays put.
 fn simulate_one_ditras_agent(
     agent_id: usize,
     home: usize,
@@ -196,14 +176,14 @@ fn simulate_one_ditras_agent(
     out_lats[out_idx] = lats[cur_loc];
     out_lngs[out_idx] = lngs[cur_loc];
     out_idx += 1;
-    record_visits(
+    record_visit(
         &mut state.visited_locs,
         &mut state.visit_counts,
         &mut state.total_visits,
         cur_loc,
     );
 
-    // Diary index 0 is the start_ts home slot — iterate from index 1 onwards
+    // Diary index 0 is the home slot at `start_ts`, already written above.
     for diary_idx in (diary_start + 1)..diary_end {
         let ts = diary_timestamps[diary_idx];
         if ts >= end_ts {
@@ -269,7 +249,7 @@ fn simulate_one_ditras_agent(
         out_lats[out_idx] = lats[cur_loc];
         out_lngs[out_idx] = lngs[cur_loc];
         out_idx += 1;
-        record_visits(
+        record_visit(
             &mut state.visited_locs,
             &mut state.visit_counts,
             &mut state.total_visits,
@@ -278,7 +258,12 @@ fn simulate_one_ditras_agent(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Simulates `n_agents` DITRAS agents in parallel.
+///
+/// Agent `i` follows diary entries `diary_starts[i]..diary_ends[i]` (timestamps in seconds).
+/// `rho`, `gamma` and the gravity arguments are as in the EPR model. Agents start (and live) at
+/// `starting_locs` if given, else at a random place. A `master_seed` makes the output
+/// reproducible.
 pub fn simulate_ditras_agents_impl(
     lats: &[f64],
     lngs: &[f64],
@@ -316,6 +301,7 @@ pub fn simulate_ditras_agents_impl(
             "starting_locs must have at least {n_agents} entries"
         ));
     }
+    validate_starting_locs(starting_locs, n)?;
     for agent in 0..n_agents {
         if diary_starts[agent] > diary_ends[agent] || diary_ends[agent] > diary_timestamps.len() {
             return Err("diary ranges must be ordered and within diary_timestamps".to_string());
@@ -372,7 +358,7 @@ pub fn simulate_ditras_agents_impl(
             |state, (agent, output)| {
                 let seed = derive_agent_seed(master_seed, agent, 0);
                 let home = match starting_locs {
-                    Some(sl) => sl[agent].min(n - 1),
+                    Some(sl) => sl[agent],
                     None => {
                         let mut rng = Xoshiro256PlusPlus::seed_from_u64(derive_agent_seed(
                             master_seed,

@@ -1,15 +1,19 @@
+//! K-Means and Gaussian mixture clustering with seeded, reproducible results.
+
 use linfa::prelude::*;
 use linfa_clustering::{GaussianMixtureModel, KMeans};
 use ndarray015::Array2;
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+/// A one-column matrix.
 fn to_f32_array2(values: Vec<f64>) -> Result<Array2<f32>, String> {
     let n = values.len();
     let f32_values: Vec<f32> = values.into_iter().map(|v| v as f32).collect();
     Array2::from_shape_vec((n, 1), f32_values).map_err(|e| e.to_string())
 }
 
+/// K-Means labels of one-dimensional `values`.
 pub fn cluster_kmeans_impl(
     values: Vec<f64>,
     n_clusters: usize,
@@ -32,14 +36,12 @@ pub fn cluster_kmeans_impl(
     Ok(model.predict(&dataset).into_raw_vec())
 }
 
-/// Cluster rows of a dense feature matrix after population-standardizing each
-/// column.  This mirrors ``sklearn.preprocessing.StandardScaler`` followed by
-/// K-Means, without materialising a Python/NumPy matrix at the binding edge.
+/// K-Means labels of the rows of a row-major matrix, after scaling each column to zero mean and
+/// unit population variance (as scikit-learn's `StandardScaler`).
 ///
-/// ``features`` is row-major and must contain exactly ``n_rows * n_features``
-/// values.  Callers can opt into multiple seeded initialisations; profile
-/// classification uses one deterministic K-Means++ start because its three
-/// deliberately coarse mobility groups are well-separated.
+/// 1. Standardize the columns.
+/// 2. Run K-Means `n_init` times with seeds `seed`, `seed + 1`, ...
+/// 3. Return the labels of the run with the lowest inertia.
 pub fn cluster_standardized_kmeans_impl(
     features: &[f64],
     n_features: usize,
@@ -112,6 +114,7 @@ pub fn cluster_standardized_kmeans_impl(
     Ok(best.expect("at least one K-Means initialisation").1)
 }
 
+/// Squared Euclidean distance.
 fn squared_distance(row: &[f64], centroid: &[f64]) -> f64 {
     row.iter()
         .zip(centroid)
@@ -119,8 +122,7 @@ fn squared_distance(row: &[f64], centroid: &[f64]) -> f64 {
         .sum()
 }
 
-/// K-Means++ specialised for FastMOB's small, dense profile matrix. Keeping
-/// its loops contiguous avoids generic ML-dataset allocation overhead.
+/// One K-Means run with K-Means++ seeding, returning `(inertia, labels)`.
 fn kmeans_plus_plus(
     values: &[f64],
     n_rows: usize,
@@ -138,8 +140,8 @@ fn kmeans_plus_plus(
     )
 }
 
-/// The profile classifier always has exactly two features.  This compact path
-/// avoids iterator and slice construction in the innermost distance loop.
+/// [`kmeans_plus_plus_generic`] written out for two features, the case of profile
+/// classification, to keep the inner loop fast.
 fn kmeans_two_dimensions(
     values: &[f64],
     n_rows: usize,
@@ -232,6 +234,7 @@ fn kmeans_two_dimensions(
     (inertia, labels)
 }
 
+/// [`kmeans_plus_plus`] for any number of features.
 fn kmeans_plus_plus_generic(
     values: &[f64],
     n_rows: usize,
@@ -322,6 +325,7 @@ fn kmeans_plus_plus_generic(
     (inertia, labels)
 }
 
+/// Gaussian mixture labels of one-dimensional `values`.
 pub fn cluster_gmm_impl(
     values: Vec<f64>,
     n_clusters: usize,

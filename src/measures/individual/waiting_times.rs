@@ -1,50 +1,45 @@
+//! Waiting times: the time between consecutive points of a user, in seconds.
+//!
+//! Batch results are `(value_starts, value_ends, values)`: user `i` owns
+//! `values[value_starts[i]..value_ends[i]]`. The `flat` variants return only `values`.
+
+use crate::utils::timestamp::Timestamp;
 use rayon::prelude::*;
 
-use crate::utils::validate_indexed_ends;
+use super::{fill_per_user, flatten_per_user};
+use crate::utils::helpers::{user_range, validate_mask};
+use crate::utils::{validate_ends, validate_indexed_ends};
 
 type WaitingTimesResult = Result<(Vec<usize>, Vec<usize>, Vec<f64>), String>;
 
-fn validate_ends(value_len: usize, ends: &[usize]) -> Result<(), String> {
-    let mut previous = 0usize;
-    for &end in ends {
-        if end < previous {
-            return Err("range ends must be monotonically non-decreasing".to_string());
-        }
-        if end > value_len {
-            return Err("range end must be within array bounds".to_string());
-        }
-        previous = end;
-    }
-    Ok(())
+/// The rows of `indices` that are not null and have a finite timestamp.
+fn timed_rows<T: Timestamp>(
+    timestamps: &[T],
+    valid_rows: Option<&[bool]>,
+    indices: &[usize],
+) -> Vec<usize> {
+    indices
+        .iter()
+        .copied()
+        .filter(|&idx| valid_rows.is_none_or(|v| v[idx]) && timestamps[idx].is_usable())
+        .collect()
 }
 
-pub fn waiting_times_for_range(timestamps_s: &[f64], start: usize, end: usize) -> Vec<f64> {
-    if end - start < 2 {
-        return Vec::new();
-    }
-    let mut waits = Vec::with_capacity(end - start - 1);
-    for idx in start + 1..end {
-        waits.push(timestamps_s[idx] - timestamps_s[idx - 1]);
-    }
-    waits
-}
-
-pub fn waiting_times_for_indexed_range(
-    timestamps_s: &[f64],
+/// Waiting times between the rows `indices[start..end]`.
+pub fn waiting_times_for_indexed_range<T: Timestamp>(
+    timestamps: &[T],
     indices: &[usize],
     start: usize,
     end: usize,
 ) -> Vec<f64> {
-    if end - start < 2 {
-        return Vec::new();
-    }
-    let mut waits = Vec::with_capacity(end - start - 1);
-    for pos in start + 1..end {
-        waits.push(timestamps_s[indices[pos]] - timestamps_s[indices[pos - 1]]);
-    }
-    waits
+    (start + 1..end)
+        .map(|pos| {
+            timestamps[indices[pos]].to_seconds() - timestamps[indices[pos - 1]].to_seconds()
+        })
+        .collect()
 }
 
+/// Where each user's waiting times go in the flat output.
 fn value_offsets_from_ends(ends: &[usize]) -> (Vec<usize>, Vec<usize>) {
     let mut starts = Vec::with_capacity(ends.len());
     let mut value_ends = Vec::with_capacity(ends.len());
@@ -59,76 +54,58 @@ fn value_offsets_from_ends(ends: &[usize]) -> (Vec<usize>, Vec<usize>) {
     (starts, value_ends)
 }
 
-pub fn waiting_times_impl(timestamps_s: &[f64], ends: &[usize]) -> WaitingTimesResult {
-    validate_ends(timestamps_s.len(), ends)?;
+/// Waiting times of every user given cumulative `ends`. Timestamps must be finite.
+pub fn waiting_times_impl<T: Timestamp>(timestamps: &[T], ends: &[usize]) -> WaitingTimesResult {
+    validate_ends(timestamps.len(), ends)?;
 
     let (value_starts, value_ends) = value_offsets_from_ends(ends);
-    let mut values = vec![0.0; value_ends.last().copied().unwrap_or(0)];
-    let mut rest = values.as_mut_slice();
-    let mut chunks = Vec::with_capacity(ends.len());
-    for (&start, &end) in value_starts.iter().zip(&value_ends) {
-        let len = end - start;
-        let (chunk, next) = rest.split_at_mut(len);
-        chunks.push(chunk);
-        rest = next;
-    }
-
-    chunks.into_par_iter().enumerate().for_each(|(i, chunk)| {
-        let row_start = if i == 0 { 0 } else { ends[i - 1] };
-        let row_end = ends[i];
-        for (out, idx) in chunk.iter_mut().zip(row_start + 1..row_end) {
-            *out = timestamps_s[idx] - timestamps_s[idx - 1];
+    let values = fill_per_user(&value_ends, |i, chunk| {
+        let rows = user_range(ends, i);
+        for (out, idx) in chunk.iter_mut().zip(rows.start + 1..rows.end) {
+            *out = timestamps[idx].to_seconds() - timestamps[idx - 1].to_seconds();
         }
     });
 
     Ok((value_starts, value_ends, values))
 }
 
-pub fn waiting_times_flat_impl(timestamps_s: &[f64], ends: &[usize]) -> Result<Vec<f64>, String> {
-    validate_ends(timestamps_s.len(), ends)?;
+/// [`waiting_times_impl`] returning only the values.
+pub fn waiting_times_flat_impl<T: Timestamp>(
+    timestamps: &[T],
+    ends: &[usize],
+) -> Result<Vec<f64>, String> {
+    validate_ends(timestamps.len(), ends)?;
 
     let total_len = value_offsets_from_ends(ends).1.last().copied().unwrap_or(0);
     let mut waits = Vec::with_capacity(total_len);
     let mut start = 0usize;
     for &end in ends {
         for idx in start + 1..end {
-            waits.push(timestamps_s[idx] - timestamps_s[idx - 1]);
+            waits.push(timestamps[idx].to_seconds() - timestamps[idx - 1].to_seconds());
         }
         start = end;
     }
     Ok(waits)
 }
 
-pub fn waiting_times_indexed_impl(
-    timestamps_s: &[f64],
+/// [`waiting_times_impl`] through `indices`, skipping null and non-finite rows.
+pub fn waiting_times_indexed_impl<T: Timestamp>(
+    timestamps: &[T],
     indices: &[usize],
     ends: &[usize],
     valid_rows: Option<&[bool]>,
 ) -> WaitingTimesResult {
-    validate_indexed_ends(timestamps_s.len(), indices, ends)?;
-    if let Some(valid_rows) = valid_rows
-        && valid_rows.len() != timestamps_s.len()
-    {
-        return Err("valid_rows and timestamps must have the same length".to_string());
-    }
+    validate_indexed_ends(timestamps.len(), indices, ends)?;
+    validate_mask(valid_rows, timestamps.len(), "timestamps")?;
 
-    if valid_rows.is_none() && indices.iter().all(|&idx| timestamps_s[idx].is_finite()) {
+    // With no row to skip, the output size is known and can be filled in place.
+    if valid_rows.is_none() && indices.iter().all(|&idx| timestamps[idx].is_usable()) {
         let (value_starts, value_ends) = value_offsets_from_ends(ends);
-        let mut values = vec![0.0; value_ends.last().copied().unwrap_or(0)];
-        let mut rest = values.as_mut_slice();
-        let mut chunks = Vec::with_capacity(ends.len());
-        for (&start, &end) in value_starts.iter().zip(&value_ends) {
-            let len = end - start;
-            let (chunk, next) = rest.split_at_mut(len);
-            chunks.push(chunk);
-            rest = next;
-        }
-
-        chunks.into_par_iter().enumerate().for_each(|(i, chunk)| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
-            for (out, pos) in chunk.iter_mut().zip(start + 1..end) {
-                *out = timestamps_s[indices[pos]] - timestamps_s[indices[pos - 1]];
+        let values = fill_per_user(&value_ends, |i, chunk| {
+            let rows = user_range(ends, i);
+            for (out, pos) in chunk.iter_mut().zip(rows.start + 1..rows.end) {
+                *out = timestamps[indices[pos]].to_seconds()
+                    - timestamps[indices[pos - 1]].to_seconds();
             }
         });
 
@@ -138,64 +115,32 @@ pub fn waiting_times_indexed_impl(
     let grouped_values: Vec<Vec<f64>> = (0..ends.len())
         .into_par_iter()
         .map(|i| {
-            let start = if i == 0 { 0 } else { ends[i - 1] };
-            let end = ends[i];
-            let valid: Vec<usize> = indices[start..end]
-                .iter()
-                .copied()
-                .filter(|&idx| valid_rows.is_none_or(|v| v[idx]) && timestamps_s[idx].is_finite())
-                .collect();
-            if valid.len() < 2 {
-                return Vec::new();
-            }
-            (1..valid.len())
-                .map(|pos| timestamps_s[valid[pos]] - timestamps_s[valid[pos - 1]])
-                .collect()
+            let valid = timed_rows(timestamps, valid_rows, &indices[user_range(ends, i)]);
+            waiting_times_for_indexed_range(timestamps, &valid, 0, valid.len())
         })
         .collect();
 
-    let mut value_starts = Vec::with_capacity(grouped_values.len());
-    let mut value_ends = Vec::with_capacity(grouped_values.len());
-    let total_len: usize = grouped_values.iter().map(Vec::len).sum();
-    let mut values = Vec::with_capacity(total_len);
-    for mut group in grouped_values {
-        value_starts.push(values.len());
-        values.append(&mut group);
-        value_ends.push(values.len());
-    }
-
-    Ok((value_starts, value_ends, values))
+    Ok(flatten_per_user(grouped_values))
 }
 
-pub fn waiting_times_indexed_flat_impl(
-    timestamps_s: &[f64],
+/// [`waiting_times_indexed_impl`] returning only the values.
+pub fn waiting_times_indexed_flat_impl<T: Timestamp>(
+    timestamps: &[T],
     indices: &[usize],
     ends: &[usize],
     valid_rows: Option<&[bool]>,
 ) -> Result<Vec<f64>, String> {
-    validate_indexed_ends(timestamps_s.len(), indices, ends)?;
-    if let Some(valid_rows) = valid_rows
-        && valid_rows.len() != timestamps_s.len()
-    {
-        return Err("valid_rows and timestamps must have the same length".to_string());
-    }
+    validate_indexed_ends(timestamps.len(), indices, ends)?;
+    validate_mask(valid_rows, timestamps.len(), "timestamps")?;
 
     let mut waits = Vec::new();
     for i in 0..ends.len() {
-        let start = if i == 0 { 0 } else { ends[i - 1] };
-        let end = ends[i];
-        let valid: Vec<usize> = indices[start..end]
-            .iter()
-            .copied()
-            .filter(|&idx| valid_rows.is_none_or(|v| v[idx]) && timestamps_s[idx].is_finite())
-            .collect();
+        let valid = timed_rows(timestamps, valid_rows, &indices[user_range(ends, i)]);
         for pos in 1..valid.len() {
-            waits.push(timestamps_s[valid[pos]] - timestamps_s[valid[pos - 1]]);
+            waits.push(
+                timestamps[valid[pos]].to_seconds() - timestamps[valid[pos - 1]].to_seconds(),
+            );
         }
     }
     Ok(waits)
-}
-
-pub fn waiting_times_seconds(timestamps_s: Vec<f64>, ends: Vec<usize>) -> WaitingTimesResult {
-    waiting_times_impl(&timestamps_s, &ends)
 }

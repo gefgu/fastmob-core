@@ -1,6 +1,6 @@
 [package]
 name = "fastmob-core"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Rust compute kernels for fastmob mobility analysis."
 license = "BSD-3-Clause"
@@ -8,11 +8,13 @@ repository = "https://github.com/gefgu/fastmob-core"
 homepage = "https://gefgu.github.io/fastmob/"
 documentation = "https://docs.rs/fastmob-core"
 readme = "README.md"
-rust-version = "1.90"
+rust-version = "1.94"
 keywords = ["mobility", "trajectory", "geospatial", "gis", "analysis"]
 categories = ["algorithms", "science"]
 include = [
     "src/**",
+    "tests/**",
+    "CHANGELOG.md",
     "Cargo.toml",
     "README.md",
     "LICENSE",

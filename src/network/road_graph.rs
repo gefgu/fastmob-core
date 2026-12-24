@@ -1,12 +1,16 @@
-//! Road/rail routing over a graph using contraction hierarchies
-//! (`fast_paths`): the graph is prepared once per session, then every
-//! shortest-path query is a fast bidirectional search instead of a fresh
-//! Dijkstra.
+//! Road/rail routing with contraction hierarchies (`fast_paths`).
+//!
+//! The graph is prepared once, then each shortest-path query is a fast bidirectional search.
+//! Edge weights are travel times in deciseconds (`_ds`), so "shortest" means quickest; physical
+//! lengths are carried separately and summed along the chosen path.
+//!
+//! Also holds nearest-node snapping, using a k-d tree over points on the unit sphere.
 
 use crate::utils::haversine::haversine_km;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
+/// A point on the unit sphere and its row in the input.
 #[derive(Clone, Copy)]
 struct SpherePoint {
     xyz: [f64; 3],
@@ -20,6 +24,8 @@ struct KdNode {
     right: Option<Box<KdNode>>,
 }
 
+/// `(lat, lng)` in degrees as a 3D unit vector, so straight-line distance orders points the
+/// same way great-circle distance does.
 fn unit_sphere(lat: f64, lng: f64) -> [f64; 3] {
     let lat = lat.to_radians();
     let lng = lng.to_radians();
@@ -27,6 +33,7 @@ fn unit_sphere(lat: f64, lng: f64) -> [f64; 3] {
     [cos_lat * lng.cos(), cos_lat * lng.sin(), lat.sin()]
 }
 
+/// Builds a balanced k-d tree, splitting on x, y, z in turn (reorders `points`).
 fn build_kd_tree(points: &mut [SpherePoint], depth: usize) -> Option<Box<KdNode>> {
     if points.is_empty() {
         return None;
@@ -60,6 +67,8 @@ fn squared_distance(left: [f64; 3], right: [f64; 3]) -> f64 {
     )
 }
 
+/// Updates `best = (index, squared distance)` with the nearest point under `node`; the lowest
+/// index wins a tie.
 fn nearest_kd(node: &KdNode, query: [f64; 3], best: &mut (usize, f64)) {
     let distance = squared_distance(query, node.point.xyz);
     if distance < best.1 || (distance == best.1 && node.point.index < best.0) {
@@ -81,6 +90,7 @@ fn nearest_kd(node: &KdNode, query: [f64; 3], best: &mut (usize, f64)) {
     }
 }
 
+/// A prepared routing graph.
 pub struct RoadGraph {
     fast_graph: fast_paths::FastGraph,
     edge_weight_ds: FxHashMap<(usize, usize), i64>,
@@ -89,8 +99,13 @@ pub struct RoadGraph {
     node_lng: Vec<f64>,
 }
 
-/// Arrow bindings use this for standalone snapping when callers have a node
-/// table but have not prepared a full routing graph yet.
+/// Nearest reference point for every query point, in parallel.
+///
+/// Returns `(index, distance_m)`: the row of the reference point and the Haversine distance in
+/// metres. Non-finite reference points are ignored; a non-finite query, or an empty reference
+/// set, gives `-1` and `INFINITY`.
+///
+/// Useful when there is a node table but no prepared [`RoadGraph`].
 pub fn batch_nearest_coordinates(
     query_lat: &[f64],
     query_lng: &[f64],
@@ -130,20 +145,17 @@ pub fn batch_nearest_coordinates(
 }
 
 impl RoadGraph {
-    /// Builds and prepares the contraction hierarchy from directed edges.
-    /// Parallel edges between the same (from, to) pair are deduped, keeping
-    /// the smallest weight; self-loops are dropped (`fast_paths` disallows them).
+    /// Prepares a graph from directed edges with travel-time weights (deciseconds).
+    ///
+    /// Of several edges between the same pair of nodes the quickest is kept, self-loops are
+    /// dropped (`fast_paths` does not allow them) and a weight of 0 is raised to 1.
     pub fn build(edge_from: &[usize], edge_to: &[usize], edge_weight_ds: &[usize]) -> Self {
         Self::build_with_length(edge_from, edge_to, edge_weight_ds, &[])
     }
 
-    /// Same as `build`, but also carries each edge's physical length (metres)
-    /// alongside its travel-time weight, so a caller can later ask "how far
-    /// (in metres) does the time-optimal route between these two nodes run"
-    /// via `batch_road_distances`, without changing which route is chosen.
-    /// `edge_length_m[i]` is missing/short (e.g. `&[]`, as `build` passes) ->
-    /// treated as `0.0`, which is fine since a caller that only needs
-    /// shortest-path weight never reads `edge_length_m()`.
+    /// [`Self::build`] plus the length in metres of each edge, reported by
+    /// [`batch_road_distances`]. Lengths do not affect which route is chosen; missing entries
+    /// count as 0.
     pub fn build_with_length(
         edge_from: &[usize],
         edge_to: &[usize],
@@ -160,13 +172,8 @@ impl RoadGraph {
         )
     }
 
-    /// Same as `build_with_length`, but also carries each node's (lat, lng),
-    /// so `batch_road_routes` can emit route geometry (waypoint coordinates)
-    /// alongside the time-optimal path, not just its total distance. A node
-    /// id `>= node_lat.len()` (or when `node_lat`/`node_lng` are empty, as
-    /// `build`/`build_with_length` pass) has no known coordinate; `node_coord`
-    /// reports `None` for it and `batch_road_routes` drops it from the
-    /// emitted waypoints while still accounting for its travel-time weight.
+    /// [`Self::build_with_length`] plus the coordinates of each node (indexed by node id), used
+    /// for route geometry and snapping. Nodes beyond the arrays have no coordinates.
     pub fn build_with_length_and_coords(
         edge_from: &[usize],
         edge_to: &[usize],
@@ -175,6 +182,7 @@ impl RoadGraph {
         node_lat: &[f64],
         node_lng: &[f64],
     ) -> Self {
+        // 1. Keep one edge per (from, to) pair.
         let mut deduped: FxHashMap<(usize, usize), (usize, f64)> =
             FxHashMap::with_capacity_and_hasher(edge_from.len(), Default::default());
         for i in 0..edge_from.len() {
@@ -194,6 +202,7 @@ impl RoadGraph {
                 .or_insert((w, len));
         }
 
+        // 2. Build the contraction hierarchy (the slow step).
         let mut input_graph = fast_paths::InputGraph::new();
         for (&(from, to), &(w, _)) in &deduped {
             input_graph.add_edge(from, to, w);
@@ -201,6 +210,7 @@ impl RoadGraph {
         input_graph.freeze();
         let fast_graph = fast_paths::prepare(&input_graph);
 
+        // 3. Keep per-edge weight and length for reading paths back.
         let mut edge_weight_ds =
             FxHashMap::with_capacity_and_hasher(deduped.len(), Default::default());
         let mut edge_length_m =
@@ -219,12 +229,12 @@ impl RoadGraph {
         }
     }
 
+    /// Scratch state for queries. It is sized to the graph, so reuse one across queries.
     pub fn new_calculator(&self) -> fast_paths::PathCalculator {
         fast_paths::create_calculator(&self.fast_graph)
     }
 
-    /// Returns (total_weight_ds, node_path including endpoints) or `None` if
-    /// `from`/`to` are in disconnected components of the graph.
+    /// `(total weight, node path including both ends)`, or `None` if `to` cannot be reached.
     pub fn shortest_path(
         &self,
         calc: &mut fast_paths::PathCalculator,
@@ -235,17 +245,17 @@ impl RoadGraph {
         Some((path.get_weight(), path.get_nodes().clone()))
     }
 
+    /// Weight of the edge `from -> to`, 0 if there is no such edge.
     pub fn edge_weight_ds(&self, from: usize, to: usize) -> i64 {
         *self.edge_weight_ds.get(&(from, to)).unwrap_or(&0)
     }
 
+    /// Length in metres of the edge `from -> to`, 0 if there is no such edge.
     pub fn edge_length_m(&self, from: usize, to: usize) -> f64 {
         *self.edge_length_m.get(&(from, to)).unwrap_or(&0.0)
     }
 
-    /// Returns `(lat, lng)` for `node`, or `None` if the graph was built
-    /// without coordinates (`build`/`build_with_length`) or `node` is out of
-    /// range for the coordinate arrays supplied to `build_with_length_and_coords`.
+    /// `(lat, lng)` of `node`, or `None` if the graph has no coordinates for it.
     pub fn node_coord(&self, node: usize) -> Option<(f64, f64)> {
         if node < self.node_lat.len() {
             Some((self.node_lat[node], self.node_lng[node]))
@@ -254,11 +264,7 @@ impl RoadGraph {
         }
     }
 
-    /// Find the nearest prepared graph node for every coordinate.  This is
-    /// deliberately kept on the prepared graph so Python callers do not have
-    /// to rebuild a sklearn index for every snap operation.  Queries are
-    /// independent and therefore parallelised with Rayon.  The exact
-    /// Haversine score is used for both selection and the returned distance.
+    /// Snaps each coordinate to the nearest graph node; see [`batch_nearest_coordinates`].
     pub fn batch_nearest_nodes(
         &self,
         latitudes: &[f64],
@@ -268,29 +274,26 @@ impl RoadGraph {
     }
 }
 
-/// Batch shortest-path distance (physical length, metres) for a set of
-/// (from_node, to_node) queries against one prepared contraction hierarchy.
-/// The batch is split into a handful of chunks per worker thread (not one
-/// chunk per query -- `PathCalculator` allocates state sized to the graph's
-/// node count, so building a fresh one per query, or even per rayon
-/// work-stealing split under `map_init`, dwarfed the actual per-query
-/// routing cost in practice); each chunk builds exactly one `PathCalculator`
-/// and reuses it for every query in that chunk. Preparing the CH itself,
-/// done once in `RoadGraph::build*`, remains the expensive one-time step.
-/// Negative node ids (an "unsnapped" sentinel, e.g. from
-/// `snap_locations_to_graph`) and CH-disconnected pairs both report
-/// `(0.0, false)`, leaving the straight-line Haversine fallback decision to
-/// the caller.
+/// Queries per parallel chunk.
+///
+/// A `PathCalculator` allocates memory proportional to the graph, so each chunk creates one and
+/// reuses it. Creating one per query costs far more than the query. Four chunks per thread
+/// still balances the load.
+fn query_chunk_size(n_queries: usize) -> usize {
+    let threads = rayon::current_num_threads().max(1);
+    (n_queries / (threads * 4)).max(1)
+}
+
+/// Length in metres of the quickest route for each `(from, to)` query.
+///
+/// Returns `(distance_m, connected)`. A negative node id (not snapped) or an unreachable pair
+/// gives `(0.0, false)`; the caller decides on a fallback.
 pub fn batch_road_distances(
     graph: &RoadGraph,
     from_nodes: &[i64],
     to_nodes: &[i64],
 ) -> (Vec<f64>, Vec<bool>) {
-    let threads = rayon::current_num_threads().max(1);
-    // 4 chunks per thread: enough chunks to balance load across workers even
-    // when per-chunk routing cost varies, without driving the per-chunk
-    // PathCalculator count high enough to matter.
-    let chunk_size = (from_nodes.len() / (threads * 4)).max(1);
+    let chunk_size = query_chunk_size(from_nodes.len());
 
     from_nodes
         .par_chunks(chunk_size)
@@ -320,21 +323,7 @@ pub fn batch_road_distances(
         .unzip()
 }
 
-/// Batch shortest-path route geometry: for each (from_node, to_node) query,
-/// walks the same time-optimal node path `batch_road_distances` uses to sum
-/// distance, but instead emits the path's waypoint coordinates (decimated to
-/// at most `max_waypoints` via `subsample_waypoints`) and per-waypoint
-/// cumulative travel-time weight. Nodes with no known coordinate (see
-/// `RoadGraph::node_coord`) are dropped from the emitted waypoints but still
-/// contribute their edge weight to the cumulative total, keeping later
-/// waypoints' cumulative values correct.
-///
-/// Results are flattened across all queries: `lats`/`lngs`/`cum_weight_ds`
-/// hold every query's waypoints back-to-back, and `starts[i]..ends[i]` is
-/// query `i`'s slice into those flat arrays (the same flat-output +
-/// user-boundary convention used elsewhere for variable-length-per-group
-/// kernels). A disconnected pair or an unsnapped (negative) node id reports
-/// `connected[i] == false` and an empty `starts[i]..ends[i]` slice.
+/// `(lats, lngs, cumulative weight, connected, starts, ends)`; see [`batch_road_routes`].
 type RouteBatch = (
     Vec<f64>,
     Vec<f64>,
@@ -343,16 +332,24 @@ type RouteBatch = (
     Vec<usize>,
     Vec<usize>,
 );
+
+/// Waypoints of one route: `(lats, lngs, cumulative weight, connected)`.
 type RouteQueryResult = (Vec<f64>, Vec<f64>, Vec<i64>, bool);
 
+/// The geometry of the quickest route for each `(from, to)` query.
+///
+/// Returns `(lats, lngs, cum_weight_ds, connected, starts, ends)`. The waypoints of all queries
+/// are stored back to back, query `i` owning `starts[i]..ends[i]`. Each route has at most
+/// `max_waypoints` points, each with the travel time (deciseconds) from the start. Nodes
+/// without coordinates are omitted, but their travel time still counts. An unsnapped or
+/// unreachable query has `connected[i] == false` and no waypoints.
 pub fn batch_road_routes(
     graph: &RoadGraph,
     from_nodes: &[i64],
     to_nodes: &[i64],
     max_waypoints: usize,
 ) -> RouteBatch {
-    let threads = rayon::current_num_threads().max(1);
-    let chunk_size = (from_nodes.len() / (threads * 4)).max(1);
+    let chunk_size = query_chunk_size(from_nodes.len());
 
     let per_query: Vec<RouteQueryResult> = from_nodes
         .par_chunks(chunk_size)
@@ -416,24 +413,21 @@ pub fn batch_road_routes(
     (out_lats, out_lngs, out_cum, connected, starts, ends)
 }
 
-/// Batch OD (origin-destination) desire-line aggregation: for each
-/// (from_node, to_node, flow) triple, walks the time-optimal path and adds
-/// `flow` to every edge the path crosses, so many OD pairs' flows can be
-/// aggregated onto a shared road-graph edge (the Overture-native analogue of
-/// stplanr's `overline`/`overline2`). Disconnected pairs and unsnapped
-/// (negative) node ids contribute their flow to the returned `dropped_flow`
-/// total instead of any edge. Edges are returned sorted by descending total
-/// flow.
+/// Flow per directed edge.
 type EdgeFlowMap = FxHashMap<(usize, usize), f64>;
 
+/// Adds up origin-destination flows on the edges of their quickest routes (like stplanr's
+/// `overline`).
+///
+/// Returns `(edge_from, edge_to, flow, dropped_flow)`, edges sorted by decreasing flow.
+/// `dropped_flow` is the total of the queries that have no route or an unsnapped end.
 pub fn batch_route_edge_flows(
     graph: &RoadGraph,
     from_nodes: &[i64],
     to_nodes: &[i64],
     flows: &[f64],
 ) -> (Vec<usize>, Vec<usize>, Vec<f64>, f64) {
-    let threads = rayon::current_num_threads().max(1);
-    let chunk_size = (from_nodes.len() / (threads * 4)).max(1);
+    let chunk_size = query_chunk_size(from_nodes.len());
 
     let (edge_maps, dropped): (Vec<EdgeFlowMap>, Vec<f64>) = from_nodes
         .par_chunks(chunk_size)
@@ -441,7 +435,7 @@ pub fn batch_route_edge_flows(
         .zip(flows.par_chunks(chunk_size))
         .map(|((from_chunk, to_chunk), flow_chunk)| {
             let mut calc = graph.new_calculator();
-            let mut local: FxHashMap<(usize, usize), f64> = FxHashMap::default();
+            let mut local = EdgeFlowMap::default();
             let mut local_dropped = 0.0;
             for ((&from, &to), &flow) in from_chunk
                 .iter()
@@ -467,7 +461,7 @@ pub fn batch_route_edge_flows(
         })
         .unzip();
 
-    let mut merged: FxHashMap<(usize, usize), f64> = FxHashMap::default();
+    let mut merged = EdgeFlowMap::default();
     for m in edge_maps {
         for (k, v) in m {
             *merged.entry(k).or_insert(0.0) += v;
@@ -490,8 +484,8 @@ pub fn batch_route_edge_flows(
     (edge_from_out, edge_to_out, flow_out, dropped_flow)
 }
 
-/// Given the full node path and per-node cumulative time, subsample down to
-/// at most `max_points`, always keeping the first and last point.
+/// Picks at most `max_points` evenly spaced waypoints, always keeping the first and last.
+/// Returns the input unchanged if it is short enough or `max_points < 2`.
 pub fn subsample_waypoints(
     lats: &[f64],
     lngs: &[f64],

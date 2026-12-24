@@ -1,3 +1,8 @@
+//! Wasserstein (earth mover's) distance in one dimension.
+
+/// The distance between two samples: the area between their empirical CDFs.
+///
+/// Samples must not contain NaN: with samples of different sizes the call would not return.
 pub fn empirical_wasserstein_1d(a: &[f64], b: &[f64]) -> Result<f64, String> {
     if a.is_empty() || b.is_empty() {
         return Err("samples must be non-empty".to_string());
@@ -8,6 +13,7 @@ pub fn empirical_wasserstein_1d(a: &[f64], b: &[f64]) -> Result<f64, String> {
     sa.sort_unstable_by(|x, y| x.total_cmp(y));
     sb.sort_unstable_by(|x, y| x.total_cmp(y));
 
+    // Equal sizes pair up value by value.
     if sa.len() == sb.len() {
         let n = sa.len() as f64;
         let sum: f64 = sa.iter().zip(sb.iter()).map(|(x, y)| (x - y).abs()).sum();
@@ -23,6 +29,7 @@ pub fn empirical_wasserstein_1d(a: &[f64], b: &[f64]) -> Result<f64, String> {
     let mut prev = sa[0].min(sb[0]);
     let mut distance = 0.0;
 
+    // Walk both samples in order, adding the area between the CDFs up to each value.
     while ia < sa.len() || ib < sb.len() {
         let next_a = if ia < sa.len() { sa[ia] } else { f64::INFINITY };
         let next_b = if ib < sb.len() { sb[ib] } else { f64::INFINITY };

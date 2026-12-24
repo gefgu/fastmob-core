@@ -1,0 +1,8 @@
+//! Values that more than one module needs.
+
+/// `i64` value that marks a missing timestamp or id (the Python layer fills nulls with it).
+pub(crate) const NULL_SENTINEL: i64 = i64::MIN;
+
+pub(crate) const SECONDS_PER_HOUR: f64 = 3600.0;
+
+pub(crate) const MINUTES_PER_DAY: usize = 24 * 60;
