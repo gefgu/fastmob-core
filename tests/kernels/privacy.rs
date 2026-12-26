@@ -90,7 +90,11 @@ fn risk(kind: AttackKind, users: &[Vec<Visit>], target: usize, k: usize, tol: f6
                 .iter()
                 .filter(|other| matches(kind, visits, &known, other, tol))
                 .count();
-            (matching > 0).then(|| 1.0 / matching as f64)
+            if matching > 0 {
+                Some(1.0 / matching as f64)
+            } else {
+                None
+            }
         })
         .fold(0.0, f64::max)
 }
