@@ -108,10 +108,10 @@ pub enum AttackKind {
     HomeWork,
 }
 
-impl TryFrom<&str> for AttackKind {
-    type Error = String;
+impl std::str::FromStr for AttackKind {
+    type Err = String;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "location" => Ok(Self::Location),
             "sequence" => Ok(Self::Sequence),
@@ -123,6 +123,14 @@ impl TryFrom<&str> for AttackKind {
             "home_work" => Ok(Self::HomeWork),
             _ => Err("unknown privacy attack kind".to_string()),
         }
+    }
+}
+
+impl TryFrom<&str> for AttackKind {
+    type Error = String;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 
