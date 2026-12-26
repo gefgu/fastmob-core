@@ -2,7 +2,7 @@
 
 Low-level Rust compute kernels for mobility and trajectory analysis.
 
-`fastmob-core` powers the Python [`fastmob`](https://github.com/gefgu/fastmob)
+`fastmob-core` powers the Python [`fastmob`](https://github.com/Fastkit-Mobility/fastmob)
 package and the higher-level `fastmob-rs` DataFrame API. It is suitable for
 Rust callers that own their columnar/slice-oriented data and want direct
 access to trajectory preparation, measures, models, networks, privacy, and
